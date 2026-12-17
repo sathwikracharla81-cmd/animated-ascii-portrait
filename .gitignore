@@ -1,0 +1,18 @@
+# Dependencies & build output
+node_modules/
+dist/
+.vercel/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+
+# Local environment & private portrait data
+.env
+.env.*
+my-portrait.js
+*.jpg
+*.jpeg
+*.png
+*.webp

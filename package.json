@@ -1,0 +1,16 @@
+{
+  "name": "ascii-portrait-studio",
+  "version": "1.0.0",
+  "description": "Living, interactive animated ASCII portrait studio running 100% locally in the browser.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 4173",
+    "build": "vite build",
+    "preview": "vite preview --port 4173",
+    "test": "node --test tests/*.test.js"
+  },
+  "devDependencies": {
+    "vite": "^8.0.0"
+  }
+}

@@ -1,0 +1,1149 @@
+import {
+  clamp,
+  smooth,
+  easeOut,
+  hash,
+  pointInPoly,
+  mapDensityToGridParams,
+  computeCalibrationGeometry,
+} from "./mathUtils.js";
+
+const RAMP = "  .:-~=+*?!7%8@0";
+const BG_RAMP = " .,:;~-";
+const SCRAMBLE = "!<>-_\\/[]{}=+*^?#%@$&01";
+const FONT = "'JetBrains Mono', 'Courier New', ui-monospace, Menlo, monospace";
+const CHAR_ASPECT = 0.6;
+const REVEAL_SECONDS = 3.4;
+
+export class AsciiPortraitEngine {
+  constructor(canvas, options = {}) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d", { alpha: false });
+    this.onCalibrationUpdate = options.onCalibrationUpdate || (() => {});
+    this.onStatsUpdate = options.onStatsUpdate || (() => {});
+
+    this.theme = options.theme === "paper" ? "paper" : "dark";
+    this.density = clamp(Number(options.density ?? 68), 1, 100);
+    this.intensity = clamp(Number(options.intensity ?? 1.0), 0, 1.5);
+    this.wind = options.wind ? { ...options.wind } : { x: 1, y: -0.2 };
+    this.debug = false;
+
+    this.reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    this.reducedMotion = this.reducedMotionQuery.matches;
+    this._onReducedMotionChange = (e) => {
+      this.reducedMotion = e.matches;
+    };
+    this.reducedMotionQuery.addEventListener("change", this._onReducedMotionChange);
+
+    this.image = null;
+    this.settings = {
+      eyes: [],
+      face: { x: 0.5, y: 0.42, w: 0.18, h: 0.28 },
+      body: [],
+      hand: [],
+      fingers: [],
+      estimated: true,
+    };
+
+    this.cells = [];
+    this.grid = [];
+    this.eyes = [];
+    this.cols = 0;
+    this.rows = 0;
+    this.cellW = 0;
+    this.cellH = 0;
+    this.offsetX = 0;
+    this.offsetY = 0;
+    this.stage = { x: 0, y: 0, w: 0, h: 0 };
+    this.bg = { cols: 0, rows: 0, w: 0, h: 0, skip: null };
+    this.mouseRadius = 180;
+    this.grain = null;
+    this.startTime = performance.now();
+
+    this.mouse = { x: 0, y: 0, sx: 0, sy: 0, active: false, presence: 0 };
+    this.gaze = { x: 0, y: 0 };
+    this.ripples = [];
+    this.calib = null; // null | { pts: Array<[number, number]>, done?: boolean }
+
+    this.dust = Array.from({ length: 90 }, () => ({
+      x: Math.random(),
+      y: Math.random(),
+      s: 0.2 + Math.random() * 0.8,
+      p: Math.random() * 6.283,
+    }));
+
+    this.bloomCanvas = document.createElement("canvas");
+    this.bloomCtx = this.bloomCanvas.getContext("2d");
+
+    this._rafId = null;
+    this._resizeTimer = null;
+    this._bindEvents();
+    this.resizeOnly();
+    this._startLoop();
+  }
+
+  _bindEvents() {
+    this._onPointerMove = (e) => this._setMouse(e.clientX, e.clientY);
+    this._onPointerLeave = () => {
+      this.mouse.active = false;
+    };
+    this._onBlur = () => {
+      this.mouse.active = false;
+    };
+    this._onPointerDown = (e) => {
+      if (e.target.closest && e.target.closest("[data-ui-interactive]")) return;
+      if (this.calib && !this.calib.done) {
+        this._handleCalibClick(e.clientX, e.clientY);
+        return;
+      }
+      this._setMouse(e.clientX, e.clientY);
+      this.triggerRipple(e.clientX, e.clientY);
+    };
+    this._onResize = () => {
+      clearTimeout(this._resizeTimer);
+      this._resizeTimer = setTimeout(() => this.build(), 140);
+    };
+
+    window.addEventListener("pointermove", this._onPointerMove);
+    document.addEventListener("pointerleave", this._onPointerLeave);
+    window.addEventListener("blur", this._onBlur);
+    window.addEventListener("pointerdown", this._onPointerDown);
+    window.addEventListener("resize", this._onResize);
+  }
+
+  destroy() {
+    if (this._rafId) cancelAnimationFrame(this._rafId);
+    clearTimeout(this._resizeTimer);
+    window.removeEventListener("pointermove", this._onPointerMove);
+    document.removeEventListener("pointerleave", this._onPointerLeave);
+    window.removeEventListener("blur", this._onBlur);
+    window.removeEventListener("pointerdown", this._onPointerDown);
+    window.removeEventListener("resize", this._onResize);
+    this.reducedMotionQuery.removeEventListener("change", this._onReducedMotionChange);
+  }
+
+  _setMouse(x, y) {
+    if (!this.mouse.active && this.mouse.presence < 0.05) {
+      this.mouse.sx = x;
+      this.mouse.sy = y;
+    }
+    this.mouse.x = x;
+    this.mouse.y = y;
+    this.mouse.active = true;
+  }
+
+  triggerRipple(x, y) {
+    this.ripples.push({
+      x,
+      y,
+      t: (performance.now() - this.startTime) / 1000,
+    });
+  }
+
+  setImage(image, newSettings = null) {
+    this.image = image;
+    if (newSettings) {
+      this.settings = {
+        eyes: [],
+        face: { x: 0.5, y: 0.42, w: 0.18, h: 0.28 },
+        body: [],
+        hand: [],
+        fingers: [],
+        ...newSettings,
+      };
+    }
+    this.calib = null;
+    this.onCalibrationUpdate({ active: false, step: 0 });
+    this.ripples.length = 0;
+    this.startTime = performance.now();
+    this.build();
+  }
+
+  setTheme(theme) {
+    this.theme = theme === "paper" ? "paper" : "dark";
+    this._applyTheme();
+  }
+
+  setDensity(density) {
+    const next = clamp(Number(density) || 68, 1, 100);
+    if (Math.abs(next - this.density) < 0.5) return;
+    this.density = next;
+    if (this.image) this.build();
+  }
+
+  setIntensity(intensity) {
+    this.intensity = clamp(Number(intensity), 0, 1.5);
+  }
+
+  setWind(wind) {
+    this.wind = {
+      x: clamp(Number(wind?.x ?? 1), -2, 2),
+      y: clamp(Number(wind?.y ?? 0), -2, 2),
+    };
+  }
+
+  setDebug(enabled) {
+    this.debug = Boolean(enabled);
+  }
+
+  replay() {
+    this.calib = null;
+    this.onCalibrationUpdate({ active: false, step: 0 });
+    this.startTime = performance.now();
+  }
+
+  startCalibration() {
+    if (!this.image) return;
+    this.calib = { pts: [] };
+    // Freeze camera reveal immediately so clicks map 1:1 to portrait coordinates
+    this.startTime = performance.now() - 60000;
+    this.onCalibrationUpdate({ active: true, step: 1, total: 3 });
+  }
+
+  cancelCalibration() {
+    if (!this.calib) return;
+    this.calib = null;
+    this.onCalibrationUpdate({ active: false, step: 0 });
+  }
+
+  _handleCalibClick(x, y) {
+    if (!this.calib || !this.image) return;
+    const nx = (x - this.offsetX) / (this.cols * this.cellW);
+    const ny = (y - this.offsetY) / (this.rows * this.cellH);
+    this.calib.pts.push([clamp(nx, 0.01, 0.99), clamp(ny, 0.01, 0.99)]);
+
+    const count = this.calib.pts.length;
+    if (count < 3) {
+      this.onCalibrationUpdate({ active: true, step: count + 1, total: 3 });
+      return;
+    }
+
+    const [leftEye, rightEye, chin] = this.calib.pts;
+    const aspect = this.image.width / Math.max(1, this.image.height);
+    const geom = computeCalibrationGeometry(leftEye, rightEye, chin, aspect);
+
+    this.settings = {
+      ...this.settings,
+      eyes: geom.eyes,
+      face: geom.face,
+      estimated: false,
+    };
+    this.calib = null;
+    this.build();
+    this.onCalibrationUpdate({ active: false, step: 3, completed: true, geometry: geom });
+  }
+
+  exportPNG() {
+    if (!this.image) return null;
+    const prevDebug = this.debug;
+    if (prevDebug) {
+      this.debug = false;
+      this._renderFrame(performance.now());
+    }
+    const dpr = this.canvas.width / Math.max(1, window.innerWidth);
+    const out = document.createElement("canvas");
+    out.width = Math.round(this.stage.w * dpr);
+    out.height = Math.round(this.stage.h * dpr);
+    out
+      .getContext("2d")
+      .drawImage(
+        this.canvas,
+        this.stage.x * dpr,
+        this.stage.y * dpr,
+        out.width,
+        out.height,
+        0,
+        0,
+        out.width,
+        out.height
+      );
+    if (prevDebug) {
+      this.debug = true;
+    }
+    return out.toDataURL("image/png");
+  }
+
+  resizeOnly() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    this.canvas.width = W * dpr;
+    this.canvas.height = H * dpr;
+    this.canvas.style.width = `${W}px`;
+    this.canvas.style.height = `${H}px`;
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.stage = { x: 0, y: 0, w: W, h: H };
+  }
+
+  build() {
+    this.resizeOnly();
+    if (!this.image) {
+      this.cells = [];
+      this.grid = [];
+      this._buildGrain();
+      return;
+    }
+
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    const { charSize, maxRows } = mapDensityToGridParams(this.density);
+    const responsiveCharSize = W < H ? charSize * 0.82 : charSize;
+    const imgAspect = this.image.width / Math.max(1, this.image.height);
+
+    const portraitH =
+      W >= H
+        ? this.stage.h * (imgAspect > 1 ? 0.96 : 1.06)
+        : Math.min(this.stage.h * 0.88, (this.stage.w * 0.96) / imgAspect);
+
+    this.rows = clamp(Math.round(portraitH / responsiveCharSize), 44, maxRows);
+    this.cols = Math.max(24, Math.round((this.rows * imgAspect) / CHAR_ASPECT));
+    this.cellH = portraitH / this.rows;
+    this.cellW = this.cellH * CHAR_ASPECT;
+    this.offsetX = this.stage.x + (this.stage.w - this.cols * this.cellW) / 2;
+    this.offsetY =
+      W >= H
+        ? this.stage.y + this.stage.h * 0.04
+        : this.stage.y + (this.stage.h - this.rows * this.cellH) / 2;
+    this.mouseRadius = Math.max(100, this.stage.h * 0.16);
+
+    const { cols, rows } = this;
+    const off = document.createElement("canvas");
+    off.width = cols;
+    off.height = rows;
+    const octx = off.getContext("2d", { willReadFrequently: true });
+    octx.imageSmoothingQuality = "high";
+    octx.drawImage(this.image, 0, 0, cols, rows);
+    const px = octx.getImageData(0, 0, cols, rows).data;
+
+    // Precompute luminance buffer for fast local mean & contrast boost
+    const lumBuf = new Float32Array(cols * rows);
+    for (let i = 0; i < cols * rows; i++) {
+      const j = i * 4;
+      lumBuf[i] = (0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
+    }
+
+    const lumAt = (c, r) => {
+      const cc = clamp(c, 0, cols - 1);
+      const rr = clamp(r, 0, rows - 1);
+      return lumBuf[rr * cols + cc];
+    };
+
+    const localMean = (c, r) => {
+      let sum = 0;
+      let n = 0;
+      for (let y = r - 2; y <= r + 2; y++) {
+        for (let x = c - 4; x <= c + 4; x++) {
+          sum += lumAt(x, y);
+          n++;
+        }
+      }
+      return sum / n;
+    };
+
+    // Border-connected white/transparent background flood-fill
+    const isBackdrop = (c, r) => {
+      const j = (r * cols + c) * 4;
+      if (px[j + 3] < 200) return true;
+      const rCh = px[j];
+      const gCh = px[j + 1];
+      const bCh = px[j + 2];
+      const sat = Math.max(rCh, gCh, bCh) - Math.min(rCh, gCh, bCh);
+      return lumBuf[r * cols + c] > 0.8 && sat < 30;
+    };
+
+    const bgMask = new Uint8Array(cols * rows);
+    const stack = [];
+    for (let c = 0; c < cols; c++) stack.push(c, 0, c, rows - 1);
+    for (let r = 0; r < rows; r++) stack.push(0, r, cols - 1, r);
+
+    while (stack.length) {
+      const r = stack.pop();
+      const c = stack.pop();
+      if (c < 0 || r < 0 || c >= cols || r >= rows) continue;
+      const idx = r * cols + c;
+      if (bgMask[idx] || !isBackdrop(c, r)) continue;
+      bgMask[idx] = 1;
+      stack.push(c + 1, r, c - 1, r, c, r + 1, c, r - 1);
+    }
+
+    const bgAt = (c, r) =>
+      c < 0 || r < 0 || c >= cols || r >= rows ? r < rows : bgMask[r * cols + c];
+
+    const face = this.settings.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 };
+    const fcx = face.x * cols;
+    const fcy = face.y * rows;
+    const hand = this.settings.hand && this.settings.hand.length > 2 ? this.settings.hand : null;
+
+    this.cells = [];
+    this.grid = Array.from({ length: rows }, () => new Array(cols).fill(null));
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        // Skip background + 1-cell halo trim
+        if (
+          bgAt(c, r) ||
+          bgAt(c - 1, r) ||
+          bgAt(c + 1, r) ||
+          bgAt(c, r - 1) ||
+          bgAt(c, r + 1)
+        ) {
+          continue;
+        }
+        const i = (r * cols + c) * 4;
+        const R = px[i];
+        const G = px[i + 1];
+        const B = px[i + 2];
+
+        const base = lumBuf[r * cols + c];
+        const detail = base - localMean(c, r);
+        const lum = clamp(base + detail * 1.6, 0, 1);
+
+        const fd = Math.hypot((c - fcx) / (face.w * cols), (r - fcy) / (face.h * rows));
+        const onBody = (this.settings.body || []).some((poly) =>
+          pointInPoly(c / cols, r / rows, poly)
+        );
+        const hair =
+          fd > 1 && lum < 0.34 && !onBody
+            ? clamp((fd - 1) * 1.4, 0, 1) * smooth(fcy - face.h * rows, rows * 0.72, r)
+            : 0;
+
+        const cell = {
+          c,
+          r,
+          R,
+          G,
+          B,
+          lum,
+          hair,
+          hand: hand ? pointInPoly(c / cols, r / rows, hand) : false,
+          body: r / rows,
+          delay: 0.35 + clamp(fd / 3.2, 0, 1) * (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.55,
+          seed: hash(r, c, 7),
+        };
+
+        if (cell.hair) {
+          const strand = Math.floor((c + Math.sin(r * 0.08) * 2.5) / 1.5);
+          cell.strand = strand;
+          cell.sPhase = hash(strand, 1) * 6.283;
+          cell.sSpeed = 0.6 + hash(strand, 2) * 0.8;
+          cell.windSide = smooth(face.x - 0.05, face.x + 0.3, c / cols);
+        }
+
+        this.cells.push(cell);
+        this.grid[r][c] = cell;
+      }
+    }
+
+    // Backdrop ASCII fog grid
+    this.bg.h = this.cellH * 2;
+    this.bg.w = this.bg.h * CHAR_ASPECT;
+    this.bg.cols = Math.ceil(this.stage.w / this.bg.w);
+    this.bg.rows = Math.ceil(this.stage.h / this.bg.h);
+    this.bg.skip = new Uint8Array(this.bg.cols * this.bg.rows);
+
+    for (let r = 0; r < this.bg.rows; r++) {
+      for (let c = 0; c < this.bg.cols; c++) {
+        const gc = Math.floor((this.stage.x + (c + 0.5) * this.bg.w - this.offsetX) / this.cellW);
+        const gr = Math.floor((this.stage.y + (r + 0.5) * this.bg.h - this.offsetY) / this.cellH);
+        if (this.grid[gr] && this.grid[gr][gc]) {
+          this.bg.skip[r * this.bg.cols + c] = 1;
+        }
+      }
+    }
+
+    // Stretch luminance to 3rd..97th percentile for crisp facial contrast
+    if (this.cells.length > 0) {
+      const sorted = this.cells.map((k) => k.lum).sort((a, b) => a - b);
+      const lo = sorted[Math.floor(sorted.length * 0.03)] || 0;
+      const hi = sorted[Math.floor(sorted.length * 0.97)] || 1;
+      const span = hi - lo || 1;
+      for (const k of this.cells) {
+        if (!k.hand) k.lum = clamp((k.lum - lo) / span, 0, 1);
+      }
+    }
+
+    // BFS distance feathering (~58px soft edge so portrait melts into backdrop)
+    const FEATHER = Math.max(3, Math.round(58 / Math.max(1, this.cellH)));
+    const dist = new Float32Array(cols * rows).fill(FEATHER);
+    const queue = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const i = r * cols + c;
+        if (bgMask[i]) {
+          dist[i] = 0;
+          queue.push(i);
+        } else {
+          const edge = Math.min(c + 1, cols - c, r + 1, rows - r);
+          if (edge < FEATHER) {
+            dist[i] = edge;
+            queue.push(i);
+          }
+        }
+      }
+    }
+
+    for (let q = 0; q < queue.length; q++) {
+      const i = queue[q];
+      const c = i % cols;
+      const r = (i / cols) | 0;
+      const d = dist[i] + 1;
+      if (d >= FEATHER) continue;
+      if (c > 0 && dist[i - 1] > d) {
+        dist[i - 1] = d;
+        queue.push(i - 1);
+      }
+      if (c < cols - 1 && dist[i + 1] > d) {
+        dist[i + 1] = d;
+        queue.push(i + 1);
+      }
+      if (r > 0 && dist[i - cols] > d) {
+        dist[i - cols] = d;
+        queue.push(i - cols);
+      }
+      if (r < rows - 1 && dist[i + cols] > d) {
+        dist[i + cols] = d;
+        queue.push(i + cols);
+      }
+    }
+
+    for (const k of this.cells) {
+      const f = smooth(0, FEATHER, dist[k.r * cols + k.c]);
+      k.fade = f;
+      if (k.hair) {
+        const loose = f < 0.9;
+        const active = hash(k.strand, 4) > 0.74 || (loose && hash(k.strand, 5) > 0.38);
+        k.sAmp = active ? (0.6 + hash(k.strand, 3) * 0.9) * (0.3 + 0.7 * k.windSide) : 0.08;
+      }
+    }
+
+    this._addFlyaways();
+    this._applyTheme();
+    this._buildEyes();
+    this.onStatsUpdate({
+      cols: this.cols,
+      rows: this.rows,
+      charCount: this.cells.length,
+    });
+  }
+
+  _addFlyaways() {
+    const SUB = 4;
+    const w = this.cols * SUB;
+    const h = this.rows * SUB;
+    const hi = document.createElement("canvas");
+    hi.width = w;
+    hi.height = h;
+    const hctx = hi.getContext("2d", { willReadFrequently: true });
+    hctx.drawImage(this.image, 0, 0, w, h);
+    const d = hctx.getImageData(0, 0, w, h).data;
+    const dark = new Uint8Array(w * h);
+
+    for (let i = 0; i < w * h; i++) {
+      const j = i * 4;
+      if (d[j + 3] < 128) continue;
+      if ((0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2]) / 255 < 0.8) {
+        dark[i] = 1;
+      }
+    }
+
+    const face = this.settings.face || { x: 0.5 };
+    for (let r = 0; r < this.rows; r++) {
+      for (let c = 0; c < this.cols; c++) {
+        if (this.grid[r][c]) continue;
+        let touching = false;
+        for (let y = r - 1; y <= r + 1 && !touching; y++) {
+          for (let x = c - 1; x <= c + 1; x++) {
+            if (this.grid[y]?.[x]) {
+              touching = true;
+              break;
+            }
+          }
+        }
+        if (touching) continue;
+
+        let n = 0;
+        let R = 0;
+        let G = 0;
+        let B = 0;
+        for (let y = r * SUB; y < (r + 1) * SUB; y++) {
+          for (let x = c * SUB; x < (c + 1) * SUB; x++) {
+            const idx = y * w + x;
+            if (dark[idx]) {
+              n++;
+              R += d[idx * 4];
+              G += d[idx * 4 + 1];
+              B += d[idx * 4 + 2];
+            }
+          }
+        }
+        const cover = n / (SUB * SUB);
+        if (cover < 0.06 || cover > 0.55) continue;
+
+        let m = 0;
+        let sx = 0;
+        let sy = 0;
+        let sxx = 0;
+        let syy = 0;
+        let sxy = 0;
+        for (let y = (r - 1) * SUB; y < (r + 2) * SUB; y++) {
+          for (let x = (c - 1) * SUB; x < (c + 2) * SUB; x++) {
+            if (x < 0 || y < 0 || x >= w || y >= h || !dark[y * w + x]) continue;
+            const X = x * CHAR_ASPECT;
+            const Y = y;
+            m++;
+            sx += X;
+            sy += Y;
+            sxx += X * X;
+            syy += Y * Y;
+            sxy += X * Y;
+          }
+        }
+        if (m === 0) continue;
+
+        const mx = sx / m;
+        const my = sy / m;
+        const cxx = sxx / m - mx * mx;
+        const cyy = syy / m - my * my;
+        const cxy = sxy / m - mx * my;
+        const angle = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+        const spread = Math.sqrt((cxx - cyy) ** 2 + 4 * cxy * cxy) / (cxx + cyy + 1e-6);
+
+        let ch = "~";
+        if (spread > 0.35) {
+          const a = ((angle % Math.PI) + Math.PI) % Math.PI;
+          ch =
+            a < Math.PI / 8 || a > (7 * Math.PI) / 8
+              ? "-"
+              : a < (3 * Math.PI) / 8
+                ? "\\"
+                : a < (5 * Math.PI) / 8
+                  ? "|"
+                  : "/";
+        }
+
+        const strand = Math.floor((c + Math.sin(r * 0.08) * 2.5) / 1.5);
+        this.cells.push({
+          c,
+          r,
+          R: R / n,
+          G: G / n,
+          B: B / n,
+          lum: 0.3,
+          wisp: ch,
+          fade: clamp(cover * 2.2, 0.25, 0.85),
+          hair: 1,
+          strand,
+          body: r / this.rows,
+          sPhase: hash(strand, 1) * 6.283,
+          sSpeed: 0.6 + hash(strand, 2) * 0.8,
+          sAmp:
+            (0.7 + hash(strand, 3) * 0.8) *
+            (0.4 + 0.6 * smooth(face.x - 0.05, face.x + 0.3, c / this.cols)),
+          delay: 0.35 + (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.55,
+          seed: hash(r, c, 7),
+        });
+      }
+    }
+  }
+
+  _applyTheme() {
+    document.body.dataset.theme = this.theme;
+    const dark = this.theme === "dark";
+
+    for (const cell of this.cells) {
+      const { lum, R, G, B } = cell;
+      const n = clamp(((dark ? lum : 1 - lum) - 0.04) / 0.92, 0, 1);
+      const ink = (0.2 + 0.8 * Math.pow(n, 0.85)) * (0.45 + 0.55 * cell.fade);
+      cell.ink = ink;
+      cell.ch =
+        cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
+
+      const grey = (R + G + B) / 3;
+      const sat = 1.35;
+      let r = grey + (R - grey) * sat;
+      let g = grey + (G - grey) * sat;
+      let b = grey + (B - grey) * sat;
+      const m = Math.max(r, g, b, 1);
+      const value = dark ? 120 + ink * 135 : 110 - ink * 100;
+      r = clamp((r / m) * value, 0, 255) | 0;
+      g = clamp((g / m) * value, 0, 255) | 0;
+      b = clamp((b / m) * value, 0, 255) | 0;
+      cell.color = `rgb(${r},${g},${b})`;
+    }
+
+    this._buildGrain();
+  }
+
+  _buildGrain() {
+    const grainCanvas = document.createElement("canvas");
+    grainCanvas.width = 160;
+    grainCanvas.height = 160;
+    const gctx = grainCanvas.getContext("2d");
+    const img = gctx.createImageData(160, 160);
+    for (let i = 0; i < img.data.length; i += 4) {
+      const v = Math.random() * 255;
+      img.data[i] = v;
+      img.data[i + 1] = v;
+      img.data[i + 2] = v;
+      img.data[i + 3] = 255;
+    }
+    gctx.putImageData(img, 0, 0);
+    this.grain = this.ctx.createPattern(grainCanvas, "repeat");
+  }
+
+  _buildEyes() {
+    this.eyes = (this.settings.eyes || []).map((e) => {
+      const cx = e.x * this.cols;
+      const cy = e.y * this.rows;
+      const rx = (e.w * this.cols) / 2;
+      const ry = Math.max((e.h * this.rows) / 2, 1.5);
+      const list = [];
+
+      for (let r = Math.floor(cy - ry); r <= Math.ceil(cy + ry); r++) {
+        for (let c = Math.floor(cx - rx); c <= Math.ceil(cx + rx); c++) {
+          const cell = this.grid[r] && this.grid[r][c];
+          if (!cell) continue;
+          const u = (c - cx) / rx;
+          const v = (r - cy) / ry;
+          if (u * u + v * v <= 1) {
+            cell.eye = { u, v };
+            list.push(cell);
+          }
+        }
+      }
+
+      const lid =
+        this.grid[Math.round(cy - ry - 1.5)]?.[Math.round(cx)] ||
+        list[0] || { ch: ":", color: this.theme === "dark" ? "#d9a98c" : "#553e32" };
+      for (const cell of list) {
+        cell.eye.lid = lid;
+      }
+      return { cells: list, cx, cy, rx, ry };
+    });
+  }
+
+  _blinkAmount(t) {
+    const period = 4.2;
+    const n = Math.floor(t / period);
+    const local = t - n * period - hash(n, 3) * 1.5;
+    const one = (x) => (x > 0 && x < 0.22 ? Math.sin((x / 0.22) * Math.PI) : 0);
+    return Math.max(one(local), hash(n, 9) > 0.7 ? one(local - 0.3) : 0);
+  }
+
+  _startLoop() {
+    const tick = (now) => {
+      this._renderFrame(now);
+      this._rafId = requestAnimationFrame(tick);
+    };
+    this._rafId = requestAnimationFrame(tick);
+  }
+
+  _renderFrame(now) {
+    const ctx = this.ctx;
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    const t = (now - this.startTime) / 1000;
+    const baseMotion = this.reducedMotion ? 0.15 : 1;
+    const motion = this.calib && !this.calib.done ? 0 : baseMotion * this.intensity;
+    const dark = this.theme === "dark";
+    const S = this.stage;
+
+    ctx.fillStyle = dark ? "#050506" : "#f3f2ee";
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(S.x, S.y, S.w, S.h);
+    ctx.clip();
+
+    if (!this.cells.length) {
+      // Ambient idle backdrop on upload welcome screen
+      this._drawAmbientWelcomeBackdrop(t, dark ? baseMotion * 0.6 : baseMotion * 0.6, dark);
+      ctx.restore();
+      return;
+    }
+
+    // Smooth mouse glide
+    this.mouse.sx += (this.mouse.x - this.mouse.sx) * 0.14;
+    this.mouse.sy += (this.mouse.y - this.mouse.sy) * 0.14;
+    this.mouse.presence += ((this.mouse.active ? 1 : 0) - this.mouse.presence) * 0.06;
+
+    this._drawBackdrop(t, motion, dark);
+
+    // Camera reveal pull-back + organic drift
+    const face = this.settings.face || { x: 0.5, y: 0.42 };
+    const eyeY = this.eyes.length ? this.eyes[0].cy / this.rows : face.y;
+    const intro = this.reducedMotion ? 1 : easeOut(t / (REVEAL_SECONDS + 1.6));
+    const fx = this.offsetX + face.x * this.cols * this.cellW;
+    const fy = this.offsetY + (eyeY + (face.y - eyeY) * intro) * this.rows * this.cellH;
+    const zoom =
+      (1 + (1 - intro) * 0.9 * Math.min(1, motion)) *
+      (1 +
+        motion *
+          0.045 *
+          smooth(REVEAL_SECONDS, REVEAL_SECONDS + 5, t) *
+          (0.5 - 0.5 * Math.cos(t * 0.14)));
+    const driftX = Math.sin(t * 0.21) * 7.5 * motion;
+    const driftY = Math.cos(t * 0.17) * 4.8 * motion;
+    const breathe = Math.sin(t * 1.25) * motion;
+
+    ctx.save();
+    ctx.translate(fx + driftX, fy + driftY);
+    ctx.scale(zoom, zoom);
+    ctx.translate(-fx, -fy);
+
+    const toWorld = (sx, sy) => [(sx - fx - driftX) / zoom + fx, (sy - fy - driftY) / zoom + fy];
+    const [mx, my] = toWorld(this.mouse.sx, this.mouse.sy);
+    const R = this.mouseRadius / zoom;
+    const pres = this.mouse.presence;
+
+    // Soft spotlight under cursor
+    if (pres > 0.01) {
+      const spot = ctx.createRadialGradient(mx, my, 0, mx, my, R * 1.35);
+      spot.addColorStop(0, dark ? `rgba(255,255,255,${0.12 * pres})` : `rgba(255,255,255,${0.48 * pres})`);
+      spot.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = spot;
+      ctx.fillRect(mx - R * 1.35, my - R * 1.35, R * 2.7, R * 2.7);
+    }
+
+    // Gaze tracking + idle eye wander
+    const eyeMidX =
+      this.offsetX +
+      (this.eyes.length ? this.eyes.reduce((s, e) => s + e.cx, 0) / this.eyes.length : this.cols * 0.5) *
+        this.cellW;
+    const eyeMidY = this.offsetY + (this.eyes.length ? this.eyes[0].cy : this.rows * 0.38) * this.cellH;
+    const wanderX = Math.sin(t * 0.4) * 0.38 * Math.min(1, motion);
+    const wanderY = Math.sin(t * 0.3) * 0.2 * Math.min(1, motion);
+    const targetX = wanderX + (clamp((mx - eyeMidX) / 300, -1, 1) - wanderX) * pres;
+    const targetY = wanderY + (clamp((my - eyeMidY) / 300, -1, 1) - wanderY) * pres;
+    this.gaze.x += (targetX - this.gaze.x) * 0.08;
+    this.gaze.y += (targetY - this.gaze.y) * 0.08;
+
+    const blink = motion > 0.02 ? this._blinkAmount(t) : 0;
+    const wind = this.wind;
+    const chestX = this.offsetX + this.cols * this.cellW * 0.5;
+
+    for (let i = this.ripples.length - 1; i >= 0; i--) {
+      if (t - this.ripples[i].t > 2.5) this.ripples.splice(i, 1);
+    }
+    const rippleWorld = this.ripples.map((rp) => {
+      const [rx, ry] = toWorld(rp.x, rp.y);
+      return { x: rx, y: ry, age: t - rp.t };
+    });
+
+    ctx.font = `bold ${this.cellH * 1.1}px ${FONT}`;
+    ctx.textBaseline = "top";
+
+    let lastColor = "";
+    let lastAlpha = -1;
+    const glowing = [];
+    const instantReveal = this.reducedMotion;
+
+    for (let idx = 0; idx < this.cells.length; idx++) {
+      const cell = this.cells[idx];
+      const p = instantReveal ? 1 : (t - cell.delay) / 0.7;
+      if (p <= 0) continue;
+
+      let ch = cell.ch;
+      let color = cell.color;
+      let alpha = cell.fade;
+
+      if (p < 1) {
+        alpha *= p;
+        ch = SCRAMBLE[Math.floor(t * 30 + cell.seed * 100) % SCRAMBLE.length];
+      }
+
+      let x = this.offsetX + cell.c * this.cellW;
+      let y = this.offsetY + cell.r * this.cellH;
+      let glow = 0;
+
+      // Natural breathing (lower body rise/fall + subtle chest widen & sway)
+      const lower = smooth(0.45, 1, cell.body);
+      y -= breathe * 3.2 * lower;
+      x += (x - chestX) * 0.006 * breathe * lower + Math.sin(t * 0.55) * 1.6 * lower * motion;
+
+      // Hair in the wind
+      if (cell.hair) {
+        const w = cell.hair * motion * cell.sAmp;
+        const sp = cell.sSpeed;
+        const ph = cell.sPhase;
+        const gust = Math.pow(0.5 + 0.5 * Math.sin(t * sp + ph - cell.r * 0.09), 2);
+        const flutter = Math.sin(t * sp * 3.1 + cell.r * 0.35 + ph * 2) * 0.25;
+        x += (wind.x * gust * 2.4 + flutter) * w * this.cellW;
+        y += wind.y * gust * 2.4 * w * this.cellH * 0.6;
+      }
+
+      // Eyes: pupil gaze tracking + realistic blinking lid closure
+      if (cell.eye && p >= 1) {
+        const src =
+          this.grid[cell.r - Math.round(this.gaze.y)]?.[cell.c - Math.round(this.gaze.x * 2)];
+        if (src && src.eye && Math.abs(cell.eye.u) < 0.85) {
+          ch = src.ch;
+          color = src.color;
+        }
+        const lidLine = -1 + 2.2 * blink;
+        if (cell.eye.v < lidLine - 0.35) {
+          ch = cell.eye.lid.ch;
+          color = cell.eye.lid.color;
+        } else if (cell.eye.v < lidLine + 0.35 && blink > 0.05) {
+          ch = "-";
+          color = dark ? "#2a2a2a" : "#111111";
+        }
+      }
+
+      // Cursor water-like light ripples
+      if (pres > 0.01) {
+        const dx = x - mx;
+        const dy = y - my;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < R * R) {
+          const d = Math.sqrt(d2) || 1;
+          const f = Math.pow(1 - d2 / (R * R), 2) * pres;
+          const wave = Math.sin(d * 0.09 - t * 6);
+          const push = wave * f * 4.5 * motion;
+          x += (dx / d) * push;
+          y += (dy / d) * push;
+          glow = Math.max(0, wave) * f * 0.62;
+        }
+      }
+
+      // Click shockwave ripples
+      for (let ri = 0; ri < rippleWorld.length; ri++) {
+        const rp = rippleWorld[ri];
+        const radius = rp.age * 420;
+        const rdx = x - rp.x;
+        const rdy = y - rp.y;
+        const rd = Math.hypot(rdx, rdy);
+        const band = 1 - Math.abs(rd - radius) / 52;
+        if (band > 0) {
+          const k = band * band * (1 - rp.age / 2.5);
+          x += (rdx / (rd || 1)) * k * 10;
+          y += (rdy / (rd || 1)) * k * 10;
+          glow = Math.max(glow, k);
+        }
+      }
+
+      // Subtle character shimmer
+      if (p >= 1 && motion > 0.05 && hash(cell.c, cell.r, Math.floor(t * 4)) > 0.996) {
+        glow = Math.max(glow, 0.6);
+      }
+
+      if (ch === " ") continue;
+      if (color !== lastColor) {
+        ctx.fillStyle = color;
+        lastColor = color;
+      }
+      if (alpha !== lastAlpha) {
+        ctx.globalAlpha = alpha;
+        lastAlpha = alpha;
+      }
+      ctx.fillText(ch, x, y);
+      if (glow > 0.03) {
+        glowing.push(ch, x, y, glow * cell.fade);
+      }
+    }
+
+    // Highlight overlay for glowing characters
+    if (glowing.length) {
+      ctx.fillStyle = dark ? "#ffffff" : "#000000";
+      for (let i = 0; i < glowing.length; i += 4) {
+        ctx.globalAlpha = Math.min(1, glowing[i + 3] * 0.8);
+        ctx.fillText(glowing[i], glowing[i + 1], glowing[i + 2]);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Calibration / Debug landmark overlay
+    if (this.debug || (this.calib && !this.calib.done)) {
+      this._drawDebugOverlay(ctx);
+    }
+
+    ctx.restore();
+
+    if (dark) this._drawBloom(W, H);
+    this._drawLens(t, dark);
+    ctx.restore();
+  }
+
+  _drawDebugOverlay(ctx) {
+    ctx.save();
+    ctx.globalAlpha = this.calib ? 0.55 : 0.35;
+    ctx.drawImage(
+      this.image,
+      this.offsetX,
+      this.offsetY,
+      this.cols * this.cellW,
+      this.rows * this.cellH
+    );
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = "#22c55e";
+    ctx.lineWidth = 1.5;
+
+    const f = this.settings.face || {};
+    ctx.beginPath();
+    ctx.ellipse(
+      this.offsetX + f.x * this.cols * this.cellW,
+      this.offsetY + f.y * this.rows * this.cellH,
+      f.w * this.cols * this.cellW,
+      f.h * this.rows * this.cellH,
+      0,
+      0,
+      Math.PI * 2
+    );
+    for (const e of this.eyes) {
+      ctx.moveTo(this.offsetX + (e.cx + e.rx) * this.cellW, this.offsetY + e.cy * this.cellH);
+      ctx.ellipse(
+        this.offsetX + e.cx * this.cellW,
+        this.offsetY + e.cy * this.cellH,
+        e.rx * this.cellW,
+        e.ry * this.cellH,
+        0,
+        0,
+        Math.PI * 2
+      );
+    }
+    ctx.stroke();
+
+    if (this.calib?.pts?.length) {
+      ctx.fillStyle = "#22c55e";
+      for (const [px, py] of this.calib.pts) {
+        ctx.beginPath();
+        ctx.arc(
+          this.offsetX + px * this.cols * this.cellW,
+          this.offsetY + py * this.rows * this.cellH,
+          5,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  _drawAmbientWelcomeBackdrop(t, motion, dark) {
+    const ctx = this.ctx;
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    const cellH = 20;
+    const cellW = cellH * CHAR_ASPECT;
+    const cols = Math.ceil(W / cellW);
+    const rows = Math.ceil(H / cellH);
+    const tm = t * motion;
+
+    ctx.font = `${cellH * 0.9}px ${FONT}`;
+    ctx.textBaseline = "top";
+    ctx.fillStyle = dark ? "rgba(180, 200, 225, 0.3)" : "rgba(60, 65, 80, 0.22)";
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const n =
+          Math.sin(c * 0.1 + tm * 0.32) +
+          Math.sin(r * 0.16 - tm * 0.22 + c * 0.04) +
+          Math.sin((c + r) * 0.06 + tm * 0.18);
+        const v = (n + 3) / 6;
+        const u = c / cols;
+        const w = r / rows;
+        const beam = Math.exp(-Math.pow((u - 0.2 - w * 0.5) * 3.8, 2)) * (1 - w * 0.45);
+        const level = v * (0.3 + beam * 0.85);
+        if (level < 0.3) continue;
+        ctx.globalAlpha = clamp((level - 0.3) * 0.75, 0, 0.36);
+        const ch = BG_RAMP[clamp(Math.floor(level * BG_RAMP.length), 1, BG_RAMP.length - 1)];
+        ctx.fillText(ch, c * cellW, r * cellH);
+      }
+    }
+    ctx.globalAlpha = 1;
+    this._drawLens(t, dark);
+  }
+
+  _drawBackdrop(t, motion, dark) {
+    const ctx = this.ctx;
+    const S = this.stage;
+    ctx.font = `${this.bg.h * 0.95}px ${FONT}`;
+    ctx.textBaseline = "top";
+    ctx.fillStyle = dark ? "rgb(200,205,215)" : "rgb(90,92,98)";
+    const tm = t * motion;
+    const fade = this.reducedMotion ? 1 : smooth(0, 1.5, t);
+
+    for (let r = 0; r < this.bg.rows; r++) {
+      for (let c = 0; c < this.bg.cols; c++) {
+        if (this.bg.skip[r * this.bg.cols + c]) continue;
+        const n =
+          Math.sin(c * 0.09 + tm * 0.35) +
+          Math.sin(r * 0.15 - tm * 0.25 + c * 0.03) +
+          Math.sin((c + r) * 0.05 + tm * 0.2);
+        const v = (n + 3) / 6;
+        const u = c / this.bg.cols;
+        const w = r / this.bg.rows;
+        const beam = Math.exp(-Math.pow((u - 0.15 - w * 0.55) * 4.2, 2)) * (1 - w * 0.5);
+        const level = v * (0.35 + beam * 0.9);
+        if (level < 0.26) continue;
+        ctx.globalAlpha = fade * clamp((level - 0.26) * (dark ? 0.9 : 0.6), 0, 0.45);
+        ctx.fillText(
+          BG_RAMP[clamp(Math.floor(level * BG_RAMP.length), 1, BG_RAMP.length - 1)],
+          S.x + c * this.bg.w,
+          S.y + r * this.bg.h
+        );
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // Floating dust motes
+    ctx.fillStyle = dark ? "rgba(255,255,255,0.35)" : "rgba(0,0,0,0.2)";
+    for (const d of this.dust) {
+      const x = S.x + ((d.x + t * 0.004 * d.s * motion) % 1) * S.w;
+      const y =
+        S.y +
+        ((d.y - t * 0.006 * d.s * motion + 1) % 1) * S.h +
+        Math.sin(t * 0.5 + d.p) * 8 * motion;
+      ctx.fillRect(x, y, d.s * 1.8, d.s * 1.8);
+    }
+  }
+
+  _drawBloom(W, H) {
+    const bw = Math.max(1, Math.ceil(W / 3));
+    const bh = Math.max(1, Math.ceil(H / 3));
+    if (this.bloomCanvas.width !== bw || this.bloomCanvas.height !== bh) {
+      this.bloomCanvas.width = bw;
+      this.bloomCanvas.height = bh;
+    }
+    this.bloomCtx.clearRect(0, 0, bw, bh);
+    this.bloomCtx.drawImage(this.canvas, 0, 0, bw, bh);
+
+    this.ctx.save();
+    this.ctx.globalCompositeOperation = "lighter";
+    this.ctx.globalAlpha = 0.58;
+    this.ctx.filter = "blur(5px)";
+    this.ctx.drawImage(this.bloomCanvas, 0, 0, W, H);
+    this.ctx.restore();
+  }
+
+  _drawLens(t, dark) {
+    const ctx = this.ctx;
+    const S = this.stage;
+    const cx = S.x + S.w / 2;
+    const cy = S.y + S.h / 2;
+
+    const vig = ctx.createRadialGradient(cx, cy, S.h * 0.45, cx, cy, S.w * 0.68);
+    vig.addColorStop(0, "rgba(0,0,0,0)");
+    vig.addColorStop(1, dark ? "rgba(0,0,0,0.62)" : "rgba(0,0,0,0.22)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(S.x, S.y, S.w, S.h);
+
+    if (this.grain) {
+      ctx.save();
+      ctx.globalAlpha = dark ? 0.045 : 0.055;
+      ctx.globalCompositeOperation = "overlay";
+      ctx.translate(Math.random() * 160, Math.random() * 160);
+      ctx.fillStyle = this.grain;
+      ctx.fillRect(S.x - 160, S.y - 160, S.w + 160, S.h + 160);
+      ctx.restore();
+    }
+
+    const fadeIn = this.reducedMotion ? 0 : 1 - smooth(0, 1.1, t);
+    if (fadeIn > 0 && this.cells.length > 0) {
+      ctx.fillStyle = `rgba(0,0,0,${fadeIn})`;
+      ctx.fillRect(S.x, S.y, S.w, S.h);
+    }
+  }
+}
