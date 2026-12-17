@@ -20,6 +20,8 @@ export function setupControls({ engine, uploader, showHud, hideHud }) {
   const densityValue = document.getElementById("density-value");
   const intensitySlider = document.getElementById("intensity-slider");
   const intensityValue = document.getElementById("intensity-value");
+  const focusSlider = document.getElementById("focus-slider");
+  const focusValue = document.getElementById("focus-value");
   const reducedMotionNote = document.getElementById("reduced-motion-note");
   const debugToggle = document.getElementById("debug-toggle");
   const gridStats = document.getElementById("grid-stats");
@@ -110,6 +112,9 @@ export function setupControls({ engine, uploader, showHud, hideHud }) {
   const initialIntensityPct = Math.round(engine.intensity * 100);
   intensitySlider.value = String(initialIntensityPct);
   intensityValue.textContent = `${initialIntensityPct}%`;
+  const initialFocusPct = Math.round(engine.portraitFocus * 100);
+  focusSlider.value = String(initialFocusPct);
+  focusValue.textContent = `${initialFocusPct}%`;
   reducedMotionNote.hidden = !engine.reducedMotion;
   updateWindUI(engine.wind.x, engine.wind.y);
 
@@ -142,6 +147,12 @@ export function setupControls({ engine, uploader, showHud, hideHud }) {
     const pct = Number(intensitySlider.value);
     intensityValue.textContent = `${pct}%`;
     engine.setIntensity(pct / 100);
+  });
+
+  focusSlider.addEventListener("input", () => {
+    const pct = Number(focusSlider.value);
+    focusValue.textContent = `${pct}%`;
+    engine.setPortraitFocus(pct / 100);
   });
 
   debugToggle.addEventListener("change", () => {

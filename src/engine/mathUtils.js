@@ -66,13 +66,13 @@ export function pointInPoly(x, y, poly) {
  * and maximum grid row count. Higher density = smaller charSize = finer facial detail.
  */
 export function mapDensityToGridParams(density) {
-  const d = clamp(Number(density) || 65, 1, 100);
-  // density 1 -> charSize 14.5px, maxRows 85
-  // density 65 -> charSize ~8.1px, maxRows 162
-  // density 100 -> charSize 5.2px, maxRows 210
+  const d = clamp(Number(density) || 82, 1, 100);
+  // density 1 -> charSize 13.5px, maxRows 95
+  // density 82 -> charSize ~6.4px, maxRows 212
+  // density 100 -> charSize 4.8px, maxRows 240
   const t = (d - 1) / 99;
-  const charSize = 14.5 - t * 9.3;
-  const maxRows = Math.round(85 + t * 125);
+  const charSize = 13.5 - t * 8.7;
+  const maxRows = Math.round(95 + t * 145);
   return { charSize, maxRows };
 }
 

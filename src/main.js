@@ -54,8 +54,9 @@ let controlsApi = null;
 
 const engine = new AsciiPortraitEngine(canvas, {
   theme: readSavedTheme(),
-  density: 68,
+  density: 82,
   intensity: 1.0,
+  portraitFocus: 0.45,
   wind: { x: 1, y: -0.2 },
   onCalibrationUpdate(state) {
     if (state.active) {

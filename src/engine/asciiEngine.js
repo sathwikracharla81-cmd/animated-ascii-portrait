@@ -8,12 +8,12 @@ import {
   computeCalibrationGeometry,
 } from "./mathUtils.js";
 
-const RAMP = "  .:-~=+*?!7%8@0";
+const RAMP = " .,:;~-=+*!?#%8&@0";
 const BG_RAMP = " .,:;~-";
 const SCRAMBLE = "!<>-_\\/[]{}=+*^?#%@$&01";
 const FONT = "'JetBrains Mono', 'Courier New', ui-monospace, Menlo, monospace";
-const CHAR_ASPECT = 0.6;
-const REVEAL_SECONDS = 3.4;
+const CHAR_ASPECT = 0.58;
+const REVEAL_SECONDS = 3.2;
 
 export class AsciiPortraitEngine {
   constructor(canvas, options = {}) {
@@ -23,9 +23,10 @@ export class AsciiPortraitEngine {
     this.onStatsUpdate = options.onStatsUpdate || (() => {});
 
     this.theme = options.theme === "paper" ? "paper" : "dark";
-    this.density = clamp(Number(options.density ?? 68), 1, 100);
+    this.density = clamp(Number(options.density ?? 82), 1, 100);
     this.intensity = clamp(Number(options.intensity ?? 1.0), 0, 1.5);
     this.wind = options.wind ? { ...options.wind } : { x: 1, y: -0.2 };
+    this.portraitFocus = clamp(Number(options.portraitFocus ?? 0.45), 0, 1);
     this.debug = false;
 
     this.reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -165,7 +166,7 @@ export class AsciiPortraitEngine {
   }
 
   setDensity(density) {
-    const next = clamp(Number(density) || 68, 1, 100);
+    const next = clamp(Number(density) || 82, 1, 100);
     if (Math.abs(next - this.density) < 0.5) return;
     this.density = next;
     if (this.image) this.build();
@@ -173,6 +174,11 @@ export class AsciiPortraitEngine {
 
   setIntensity(intensity) {
     this.intensity = clamp(Number(intensity), 0, 1.5);
+  }
+
+  setPortraitFocus(focus) {
+    this.portraitFocus = clamp(Number(focus), 0, 1);
+    if (this.cells.length) this._applyTheme();
   }
 
   setWind(wind) {
@@ -396,9 +402,18 @@ export class AsciiPortraitEngine {
 
         const base = lumBuf[r * cols + c];
         const detail = base - localMean(c, r);
-        const lum = clamp(base + detail * 1.6, 0, 1);
+        const lum = clamp(Math.pow(clamp(base + detail * 2.15, 0.001, 1), 0.74), 0, 1);
 
-        const fd = Math.hypot((c - fcx) / (face.w * cols), (r - fcy) / (face.h * rows));
+        const faceCenters =
+          this.settings.faces && this.settings.faces.length
+            ? this.settings.faces
+            : [{ x: face.x, y: face.y }];
+        let minFaceDist = 1e9;
+        for (const fc of faceCenters) {
+          const d = Math.hypot((c - fc.x * cols) / (face.w * cols), (r - fc.y * rows) / (face.h * rows));
+          if (d < minFaceDist) minFaceDist = d;
+        }
+        const fd = minFaceDist;
         const onBody = (this.settings.body || []).some((poly) =>
           pointInPoly(c / cols, r / rows, poly)
         );
@@ -415,9 +430,10 @@ export class AsciiPortraitEngine {
           B,
           lum,
           hair,
+          fd,
           hand: hand ? pointInPoly(c / cols, r / rows, hand) : false,
           body: r / rows,
-          delay: 0.35 + clamp(fd / 3.2, 0, 1) * (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.55,
+          delay: 0.3 + clamp(fd / 3.2, 0, 1) * (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.5,
           seed: hash(r, c, 7),
         };
 
@@ -451,12 +467,15 @@ export class AsciiPortraitEngine {
       }
     }
 
-    // Stretch luminance to 3rd..97th percentile for crisp facial contrast
+    // Stretch luminance primarily around detected face/subject regions so bright
+    // windows or background highlights don't crush facial midtones.
     if (this.cells.length > 0) {
-      const sorted = this.cells.map((k) => k.lum).sort((a, b) => a - b);
-      const lo = sorted[Math.floor(sorted.length * 0.03)] || 0;
-      const hi = sorted[Math.floor(sorted.length * 0.97)] || 1;
-      const span = hi - lo || 1;
+      const subjectCells = this.cells.filter((k) => k.fd <= 2.3);
+      const sample = subjectCells.length >= 80 ? subjectCells : this.cells;
+      const sorted = sample.map((k) => k.lum).sort((a, b) => a - b);
+      const lo = sorted[Math.floor(sorted.length * 0.02)] || 0;
+      const hi = sorted[Math.floor(sorted.length * 0.98)] || 1;
+      const span = Math.max(0.18, hi - lo);
       for (const k of this.cells) {
         if (!k.hand) k.lum = clamp((k.lum - lo) / span, 0, 1);
       }
@@ -632,6 +651,7 @@ export class AsciiPortraitEngine {
           wisp: ch,
           fade: clamp(cover * 2.2, 0.25, 0.85),
           hair: 1,
+          fd: 1.6,
           strand,
           body: r / this.rows,
           sPhase: hash(strand, 1) * 6.283,
@@ -652,19 +672,27 @@ export class AsciiPortraitEngine {
 
     for (const cell of this.cells) {
       const { lum, R, G, B } = cell;
-      const n = clamp(((dark ? lum : 1 - lum) - 0.04) / 0.92, 0, 1);
-      const ink = (0.2 + 0.8 * Math.pow(n, 0.85)) * (0.45 + 0.55 * cell.fade);
+      // Gently attenuate distant background characters outside face/body areas when Portrait Focus is on
+      const fdVal = cell.fd ?? 1;
+      const focusWeight =
+        this.portraitFocus > 0
+          ? 1 - this.portraitFocus * 0.55 * smooth(1.35, 3.2, fdVal)
+          : 1;
+      cell.renderAlpha = cell.fade * focusWeight;
+
+      const n = clamp(((dark ? lum : 1 - lum) - 0.02) / 0.94, 0, 1);
+      const ink = (0.24 + 0.76 * Math.pow(n, 0.82)) * (0.5 + 0.5 * cell.fade) * (0.65 + 0.35 * focusWeight);
       cell.ink = ink;
       cell.ch =
         cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
 
       const grey = (R + G + B) / 3;
-      const sat = 1.35;
+      const sat = 1.18;
       let r = grey + (R - grey) * sat;
       let g = grey + (G - grey) * sat;
       let b = grey + (B - grey) * sat;
       const m = Math.max(r, g, b, 1);
-      const value = dark ? 120 + ink * 135 : 110 - ink * 100;
+      const value = dark ? (155 + ink * 100) * (0.7 + 0.3 * focusWeight) : 125 - ink * 115;
       r = clamp((r / m) * value, 0, 255) | 0;
       g = clamp((g / m) * value, 0, 255) | 0;
       b = clamp((b / m) * value, 0, 255) | 0;
@@ -831,7 +859,7 @@ export class AsciiPortraitEngine {
       return { x: rx, y: ry, age: t - rp.t };
     });
 
-    ctx.font = `bold ${this.cellH * 1.1}px ${FONT}`;
+    ctx.font = `700 ${this.cellH * 1.18}px ${FONT}`;
     ctx.textBaseline = "top";
 
     let lastColor = "";
@@ -846,7 +874,7 @@ export class AsciiPortraitEngine {
 
       let ch = cell.ch;
       let color = cell.color;
-      let alpha = cell.fade;
+      let alpha = cell.renderAlpha ?? cell.fade;
 
       if (p < 1) {
         alpha *= p;
@@ -1112,8 +1140,8 @@ export class AsciiPortraitEngine {
 
     this.ctx.save();
     this.ctx.globalCompositeOperation = "lighter";
-    this.ctx.globalAlpha = 0.58;
-    this.ctx.filter = "blur(5px)";
+    this.ctx.globalAlpha = 0.36;
+    this.ctx.filter = "blur(4px)";
     this.ctx.drawImage(this.bloomCanvas, 0, 0, W, H);
     this.ctx.restore();
   }
