@@ -68,12 +68,52 @@ export function pointInPoly(x, y, poly) {
 export function mapDensityToGridParams(density) {
   const d = clamp(Number(density) || 88, 1, 100);
   // density 1 -> charSize 12.5px, maxRows 100
-  // density 88 -> charSize ~5.2px, maxRows 240
-  // density 100 -> charSize 4.2px, maxRows 260
+  // density 88 -> charSize ~5.0px, maxRows 250
+  // density 100 -> charSize 4.0px, maxRows 280
   const t = (d - 1) / 99;
-  const charSize = 12.5 - t * 8.3;
-  const maxRows = Math.round(100 + t * 160);
+  const charSize = 12.5 - t * 8.5;
+  const maxRows = Math.round(100 + t * 180);
   return { charSize, maxRows };
+}
+
+/**
+ * Face Detail presets controlling edge contour sharpness, local contrast gain,
+ * and adaptive detail preservation in facial features.
+ */
+export const FACE_DETAIL_PRESETS = {
+  low: { label: "Low", detailGain: 0.65, edgeWeight: 0.12, localGain: 0.35, gamma: 0.78 },
+  medium: { label: "Medium", detailGain: 1.05, edgeWeight: 0.28, localGain: 0.65, gamma: 0.72 },
+  high: { label: "High", detailGain: 1.45, edgeWeight: 0.48, localGain: 1.0, gamma: 0.68 },
+  ultra: { label: "Ultra", detailGain: 1.85, edgeWeight: 0.68, localGain: 1.35, gamma: 0.64 },
+};
+
+export function getFaceDetailConfig(level) {
+  return FACE_DETAIL_PRESETS[level] || FACE_DETAIL_PRESETS.high;
+}
+
+/**
+ * Apply brightness and contrast adjustment to a normalized luminance value [0, 1].
+ * brightness: 0.5..1.8 (1.0 = neutral), contrast: 0.5..1.8 (1.0 = neutral).
+ */
+export function applyToneAdjust(lum, brightness = 1, contrast = 1) {
+  const lifted = lum * brightness;
+  return clamp((lifted - 0.5) * contrast + 0.5, 0, 1);
+}
+
+/**
+ * Pick an oriented ASCII contour glyph from gradient components (gx, gy).
+ * Returns null if the edge is too weak or mostly flat.
+ */
+export function pickContourGlyph(gx, gy, minMag = 0.14) {
+  const mag = Math.hypot(gx, gy);
+  if (mag < minMag) return null;
+  // Tangent vector in screen coordinates (x right, y down) is (-gy, gx):
+  // 0 -> '-', pi/4 (right+down) -> '\', pi/2 -> '|', 3pi/4 (left+down) -> '/'
+  const angle = ((Math.atan2(gx, -gy) % Math.PI) + Math.PI) % Math.PI;
+  if (angle < Math.PI / 8 || angle >= (7 * Math.PI) / 8) return "-";
+  if (angle < (3 * Math.PI) / 8) return "\\";
+  if (angle < (5 * Math.PI) / 8) return "|";
+  return "/";
 }
 
 /**

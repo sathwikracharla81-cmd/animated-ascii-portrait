@@ -57,6 +57,9 @@ const engine = new AsciiPortraitEngine(canvas, {
   density: 88,
   intensity: 1.0,
   portraitFocus: 0.65,
+  faceDetail: "high",
+  contrast: 1.1,
+  brightness: 1.08,
   wind: { x: 1, y: -0.2 },
   onCalibrationUpdate(state) {
     if (state.active) {
@@ -72,6 +75,9 @@ const engine = new AsciiPortraitEngine(canvas, {
   },
   onStatsUpdate(stats) {
     controlsApi?.updateStats(stats);
+  },
+  onRenderOverlay(info) {
+    controlsApi?.renderCompareOverlay(info);
   },
 });
 

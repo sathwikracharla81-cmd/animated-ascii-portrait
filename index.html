@@ -13,6 +13,16 @@
 <body data-theme="dark">
   <canvas id="portrait" aria-label="Interactive animated ASCII portrait canvas"></canvas>
 
+  <!-- Optional Before / After Comparison Layer (only visible when Compare mode is toggled) -->
+  <div id="compare-layer" class="compare-layer" hidden>
+    <canvas id="compare-canvas" aria-hidden="true"></canvas>
+    <div id="compare-divider" class="compare-divider" role="slider" tabindex="0" aria-label="Before and after comparison split" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" data-ui-interactive>
+      <div class="compare-handle" aria-hidden="true">↔</div>
+    </div>
+    <span class="compare-tag compare-tag-left">Original Reference</span>
+    <span class="compare-tag compare-tag-right">Pure ASCII</span>
+  </div>
+
   <!-- Upload Welcome Screen -->
   <main id="welcome" class="welcome" data-ui-interactive>
     <section class="upload-card" aria-labelledby="app-title">
@@ -22,8 +32,8 @@
       </div>
       <h1 id="app-title">Animated ASCII Portrait</h1>
       <p class="subtitle">
-        Transform any photograph into a living, glowing portrait of characters —
-        breathing, blinking, tracking your cursor, and swaying in the wind.
+        Transform any photograph into a living, glowing portrait of pure ASCII characters —
+        preserving facial identity while breathing, blinking, and tracking your cursor.
       </p>
 
       <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload or drop a portrait image">
@@ -58,7 +68,7 @@
     </section>
   </main>
 
-  <!-- Global Drag & Drop Overlay (when swapping photos) -->
+  <!-- Global Drag & Drop Overlay -->
   <div id="drag-overlay" class="drag-overlay" hidden aria-hidden="true">
     <div class="drag-overlay-box">
       <span class="drag-glyph">@ * +</span>
@@ -67,19 +77,33 @@
     </div>
   </div>
 
-  <!-- Top HUD Banner (Calibration prompts, errors, or notifications) -->
+  <!-- Top HUD Banner (Calibration / Framing / Notifications) -->
   <div id="hud-banner" class="hud-banner" role="status" aria-live="polite" hidden data-ui-interactive>
     <span id="hud-text"></span>
-    <button id="hud-cancel" type="button" class="hud-close" hidden aria-label="Cancel calibration">Cancel</button>
+    <button id="hud-cancel" type="button" class="hud-close" hidden>Done</button>
   </div>
 
   <!-- Floating Interactive Control Dock -->
   <div id="controls-wrap" class="controls-wrap" hidden data-ui-interactive>
     <!-- Collapsible Tune Popover -->
-    <section id="tune-panel" class="tune-panel" hidden aria-label="Portrait animation controls">
+    <section id="tune-panel" class="tune-panel" hidden aria-label="Portrait quality and animation controls">
       <div class="tune-header">
         <span>Portrait Studio</span>
         <span id="grid-stats" class="grid-stats"></span>
+      </div>
+
+      <!-- Face Detail Segmented Control -->
+      <div class="control-group">
+        <div class="control-label">
+          <span>Face Detail</span>
+          <span id="detail-value" class="control-val">High</span>
+        </div>
+        <div class="segmented" role="group" aria-label="Face detail level">
+          <button type="button" class="seg-btn" data-detail="low">Low</button>
+          <button type="button" class="seg-btn" data-detail="medium">Med</button>
+          <button type="button" class="seg-btn is-active" data-detail="high">High</button>
+          <button type="button" class="seg-btn" data-detail="ultra">Ultra</button>
+        </div>
       </div>
 
       <div class="control-group">
@@ -90,25 +114,61 @@
         <input id="density-slider" type="range" min="15" max="100" step="1" value="88" />
       </div>
 
-      <div class="control-group">
-        <div class="control-label">
-          <label for="intensity-slider">Animation Intensity</label>
-          <span id="intensity-value" class="control-val">100%</span>
+      <div class="two-col">
+        <div class="control-group">
+          <div class="control-label">
+            <label for="contrast-slider">Contrast</label>
+            <span id="contrast-value" class="control-val">110%</span>
+          </div>
+          <input id="contrast-slider" type="range" min="50" max="180" step="5" value="110" />
         </div>
-        <input id="intensity-slider" type="range" min="0" max="150" step="5" value="100" />
-        <p id="reduced-motion-note" class="micro-note" hidden>
-          System reduced-motion preference is active.
-        </p>
+
+        <div class="control-group">
+          <div class="control-label">
+            <label for="brightness-slider">Brightness</label>
+            <span id="brightness-value" class="control-val">108%</span>
+          </div>
+          <input id="brightness-slider" type="range" min="50" max="180" step="5" value="108" />
+        </div>
       </div>
 
-      <div class="control-group">
-        <div class="control-label">
-          <label for="focus-slider">Portrait Focus (Fade BG)</label>
-          <span id="focus-value" class="control-val">65%</span>
+      <div class="two-col">
+        <div class="control-group">
+          <div class="control-label">
+            <label for="focus-slider">Background Fade</label>
+            <span id="focus-value" class="control-val">65%</span>
+          </div>
+          <input id="focus-slider" type="range" min="0" max="100" step="5" value="65" />
         </div>
-        <input id="focus-slider" type="range" min="0" max="100" step="5" value="65" />
+
+        <div class="control-group">
+          <div class="control-label">
+            <label for="intensity-slider">Animation</label>
+            <span id="intensity-value" class="control-val">100%</span>
+          </div>
+          <input id="intensity-slider" type="range" min="0" max="150" step="5" value="100" />
+        </div>
       </div>
 
+      <p id="reduced-motion-note" class="micro-note" hidden>
+        System reduced-motion preference is active.
+      </p>
+
+      <!-- Photo Framing & Zoom -->
+      <div class="control-group framing-box">
+        <div class="control-label">
+          <label for="zoom-slider">Photo Zoom &amp; Reposition</label>
+          <span id="zoom-value" class="control-val">1.00×</span>
+        </div>
+        <input id="zoom-slider" type="range" min="1" max="3" step="0.05" value="1" />
+        <div class="framing-actions">
+          <button id="frame-pan-btn" type="button" class="chip-btn" aria-pressed="false">Drag to Reposition</button>
+          <button id="auto-frame-btn" type="button" class="chip-btn">Auto-Frame Face</button>
+          <button id="reset-frame-btn" type="button" class="chip-btn">Reset</button>
+        </div>
+      </div>
+
+      <!-- Wind Compass -->
       <div class="control-group">
         <div class="control-label">
           <span>Wind Direction</span>
@@ -148,6 +208,14 @@
         <span>Photo</span>
       </button>
 
+      <button id="compare-btn" type="button" class="dock-btn" aria-pressed="false" title="Before / After comparison (B)">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="16" rx="2"></rect>
+          <line x1="12" y1="4" x2="12" y2="20"></line>
+        </svg>
+        <span>Compare</span>
+      </button>
+
       <button id="replay-btn" type="button" class="dock-btn" title="Replay reveal animation (R)">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
           <polyline points="1 4 1 10 7 10"></polyline>
@@ -157,7 +225,7 @@
       </button>
 
       <button id="theme-btn" type="button" class="dock-btn" title="Switch Dark / Light theme (T)">
-        <svg id="theme-icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
           <circle cx="12" cy="12" r="5"></circle>
           <line x1="12" y1="1" x2="12" y2="3"></line>
           <line x1="12" y1="21" x2="12" y2="23"></line>
@@ -179,7 +247,7 @@
         <span>Calibrate</span>
       </button>
 
-      <button id="tune-btn" type="button" class="dock-btn" aria-expanded="false" aria-controls="tune-panel" title="Adjust density, intensity & wind">
+      <button id="tune-btn" type="button" class="dock-btn" aria-expanded="false" aria-controls="tune-panel" title="Quality, framing & animation settings">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
           <line x1="4" y1="21" x2="4" y2="14"></line>
           <line x1="4" y1="10" x2="4" y2="3"></line>

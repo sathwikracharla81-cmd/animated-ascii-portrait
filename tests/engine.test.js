@@ -10,6 +10,9 @@ import {
   windFromAngle,
   computeCalibrationGeometry,
   validateImageFile,
+  getFaceDetailConfig,
+  applyToneAdjust,
+  pickContourGlyph,
   MAX_IMAGE_BYTES,
 } from "../src/engine/mathUtils.js";
 
@@ -86,4 +89,28 @@ test("validateImageFile accepts JPG, JPEG, PNG, WEBP and rejects invalid inputs"
     validateImageFile({ name: "huge.png", type: "image/png", size: MAX_IMAGE_BYTES + 1 }).valid,
     false
   );
+});
+
+test("getFaceDetailConfig returns ordered presets from low to ultra", () => {
+  const low = getFaceDetailConfig("low");
+  const ultra = getFaceDetailConfig("ultra");
+  assert.ok(ultra.detailGain > low.detailGain);
+  assert.ok(ultra.edgeWeight > low.edgeWeight);
+  assert.equal(getFaceDetailConfig("unknown").label, "High");
+});
+
+test("applyToneAdjust adjusts brightness and contrast within [0, 1]", () => {
+  assert.equal(applyToneAdjust(0.5, 1.0, 1.0), 0.5);
+  assert.ok(applyToneAdjust(0.5, 1.4, 1.0) > 0.5);
+  assert.ok(applyToneAdjust(0.2, 1.0, 1.6) < 0.2);
+  assert.ok(applyToneAdjust(0.8, 1.0, 1.6) > 0.8);
+  assert.equal(applyToneAdjust(0.9, 2.0, 2.0), 1);
+});
+
+test("pickContourGlyph classifies horizontal, vertical, and diagonal edges", () => {
+  assert.equal(pickContourGlyph(0.01, 0.01, 0.15), null);
+  assert.equal(pickContourGlyph(0, 0.4, 0.15), "-");
+  assert.equal(pickContourGlyph(0.4, 0, 0.15), "|");
+  assert.equal(pickContourGlyph(0.3, 0.3, 0.15), "/");
+  assert.equal(pickContourGlyph(-0.3, 0.3, 0.15), "\\");
 });

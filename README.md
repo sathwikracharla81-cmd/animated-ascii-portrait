@@ -7,21 +7,23 @@ Inspired by [aiwithaarzoo/animated-ASCII-portrait](https://github.com/aiwithaarz
 ## Features
 
 - **100% Private Local Processing**: Supports drag-and-drop and file selection for `JPG`, `JPEG`, `PNG`, and `WEBP` images (up to 25 MB). All pixel sampling and rendering happen strictly client-side in your browser.
-- **High-Detail ASCII Portrait Engine**:
-  - Local-contrast boosted luminance mapping (`"  .:-~=+*?!7%8@0"`) and 3rd–97th percentile tone stretching to preserve facial identity, eyes, nose, lips, and hairstyle.
-  - Preserves original photograph hues with subtle saturation boost and dark-mode multi-pass canvas bloom.
+- **Face-Preserving ASCII Engine**:
+  - 2× supersampled image sampling with Sobel edge contour preservation and adaptive detail across facial features, hair, and background.
+  - Local-contrast normalization and luminance-calibrated ramp (`" .,:;-~=+*!?%8#@0"`) to keep eyes, eyebrows, nose, lips, glasses, and facial proportions sharp and recognizable.
+  - Preserves original photograph hues with subtle saturation boost and crisp dark-mode bloom.
   - Automatic border-connected background removal, edge feathering into a drifting ASCII fog backdrop, and 4×4 sub-pixel flyaway hair detection (`- / | \ ~`).
-  - Automatic client-side face & eye estimation on upload, plus guided **3-click Eye & Chin Calibration (`C`)** and **Landmark Guides (`D`)**.
+  - Automatic client-side multi-face & eye estimation on upload, plus guided **3-click Eye & Chin Calibration (`C`)** and **Landmark Guides (`D`)**.
 - **Real-Time Living Animations**:
   - Cinematic camera pull-back and outward scrambling character decode reveal on load & replay (`R`).
-  - Natural chest/shoulder breathing cycle (~12 breaths/min) and subtle camera drift.
+  - Natural chest/shoulder breathing cycle anchored strictly below the chin so facial features never distort.
   - Realistic periodic blinking (with occasional double-blinks) and smooth cursor-following eye gaze.
   - Strand-segmented hair blowing naturally with adjustable wind direction & strength.
   - Cursor spotlight, rolling water-like light ripples on mouse movement, expanding shockwaves on click/tap, volumetric diagonal light beam, floating dust motes, and film grain.
-- **Interactive Controls & Accessibility**:
-  - Dark & Light (Paper) themes (`T`), persisted in `localStorage`.
-  - Real-time **Character Density**, **Animation Intensity**, and interactive **Wind Direction** compass pad.
-  - **Save PNG (`S`)** high-resolution export and **Hide UI (`H`)** pure full-screen mode.
+- **Quality Controls, Framing & Compare Mode**:
+  - **Face Detail** (`Low` / `Medium` / `High` / `Ultra`), **Character Density**, **Contrast**, **Brightness**, **Background Fade**, and **Animation Intensity**.
+  - **Photo Zoom & Reposition**: Zoom (`1.0×`–`3.0×`), Drag-to-Reposition, and **Auto-Frame Face**.
+  - **Before / After Compare (`B`)**: Interactive split-screen slider comparing the framed reference photo against the live 100% pure ASCII output.
+  - Dark & Light (Paper) themes (`T`), **Save PNG (`S`)** high-resolution export, and **Hide UI (`H`)** full-screen mode.
   - Respects `prefers-reduced-motion: reduce`.
 
 ## Local Setup
@@ -46,6 +48,7 @@ npm run preview
 | Key | Action |
 | --- | --- |
 | `T` | Toggle Dark / Light theme |
+| `B` | Toggle Before / After split comparison |
 | `R` | Replay opening reveal animation |
 | `S` | Save current portrait frame as PNG |
 | `C` | Calibrate left eye, right eye, and chin (3 clicks) |

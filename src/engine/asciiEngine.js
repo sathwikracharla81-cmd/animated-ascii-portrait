@@ -6,14 +6,18 @@ import {
   pointInPoly,
   mapDensityToGridParams,
   computeCalibrationGeometry,
+  getFaceDetailConfig,
+  applyToneAdjust,
+  pickContourGlyph,
 } from "./mathUtils.js";
 
-const RAMP = " .,:;-=+*#%8&@MW";
+const FACE_RAMP = " .,:;-~=+*!?%8#@0";
+const HAIR_RAMP = " .,:;~-=+*#%8@";
+const SPARSE_RAMP = " .,:;-~=+*";
 const BG_RAMP = " .,:;~-";
 const SCRAMBLE = "!<>-_\\/[]{}=+*^?#%@$&01";
 const FONT = "'JetBrains Mono', 'Courier New', ui-monospace, Menlo, monospace";
-const CHAR_ASPECT = 0.56;
-const REVEAL_SECONDS = 3.0;
+const REVEAL_SECONDS = 2.6;
 
 export class AsciiPortraitEngine {
   constructor(canvas, options = {}) {
@@ -21,13 +25,22 @@ export class AsciiPortraitEngine {
     this.ctx = canvas.getContext("2d", { alpha: false });
     this.onCalibrationUpdate = options.onCalibrationUpdate || (() => {});
     this.onStatsUpdate = options.onStatsUpdate || (() => {});
+    this.onRenderOverlay = options.onRenderOverlay || (() => {});
 
     this.theme = options.theme === "paper" ? "paper" : "dark";
     this.density = clamp(Number(options.density ?? 88), 1, 100);
     this.intensity = clamp(Number(options.intensity ?? 1.0), 0, 1.5);
     this.wind = options.wind ? { ...options.wind } : { x: 1, y: -0.2 };
     this.portraitFocus = clamp(Number(options.portraitFocus ?? 0.65), 0, 1);
+    this.faceDetail = options.faceDetail || "high";
+    this.contrast = clamp(Number(options.contrast ?? 1.1), 0.5, 1.8);
+    this.brightness = clamp(Number(options.brightness ?? 1.08), 0.5, 1.8);
+    this.framing = { zoom: 1, panX: 0, panY: 0 };
     this.debug = false;
+
+    // Measure actual monospace advance ratio so faces never stretch or compress
+    this.ctx.font = `700 100px ${FONT}`;
+    this.charAspect = clamp(this.ctx.measureText("M").width / 100 || 0.6, 0.52, 0.66);
 
     this.reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
     this.reducedMotion = this.reducedMotionQuery.matches;
@@ -143,15 +156,18 @@ export class AsciiPortraitEngine {
 
   setImage(image, newSettings = null) {
     this.image = image;
+    this.framing = { zoom: 1, panX: 0, panY: 0 };
     if (newSettings) {
-      this.settings = {
+      this.baseSettings = {
         eyes: [],
         face: { x: 0.5, y: 0.42, w: 0.18, h: 0.28 },
+        faces: [],
         body: [],
         hand: [],
         fingers: [],
         ...newSettings,
       };
+      this.settings = this._mapSettingsToFraming(this.baseSettings);
     }
     this.calib = null;
     this.onCalibrationUpdate({ active: false, step: 0 });
@@ -160,13 +176,74 @@ export class AsciiPortraitEngine {
     this.build();
   }
 
+  _mapSettingsToFraming(base) {
+    const { zoom, panX, panY } = this.framing;
+    const mapPt = (x, y) => [
+      (x - 0.5) * zoom + 0.5 + panX,
+      (y - 0.5) * zoom + 0.5 + panY,
+    ];
+    const [fx, fy] = mapPt(base.face.x, base.face.y);
+    return {
+      ...base,
+      face: {
+        x: fx,
+        y: fy,
+        w: base.face.w * zoom,
+        h: base.face.h * zoom,
+      },
+      faces: (base.faces || []).map((f) => {
+        const [x, y] = mapPt(f.x, f.y);
+        return { x, y };
+      }),
+      eyes: (base.eyes || []).map((e) => {
+        const [x, y] = mapPt(e.x, e.y);
+        return { x, y, w: e.w * zoom, h: e.h * zoom };
+      }),
+    };
+  }
+
+  setFraming({ zoom, panX, panY }, rebuild = true) {
+    const nextZoom = clamp(Number(zoom ?? this.framing.zoom), 1, 3.0);
+    const maxPan = Math.max(0.15, (nextZoom - 1) * 0.5 + 0.25);
+    this.framing = {
+      zoom: nextZoom,
+      panX: clamp(Number(panX ?? this.framing.panX), -maxPan, maxPan),
+      panY: clamp(Number(panY ?? this.framing.panY), -maxPan, maxPan),
+    };
+    if (this.baseSettings) {
+      this.settings = this._mapSettingsToFraming(this.baseSettings);
+    }
+    if (rebuild && this.image) {
+      this.build();
+    }
+  }
+
+  autoCenterFace() {
+    if (!this.baseSettings) return this.framing;
+    const target = this.baseSettings.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.24 };
+    const faces = this.baseSettings.faces || [];
+    let cx = target.x;
+    let cy = target.y;
+    let zoom = 1.65;
+    if (faces.length >= 2) {
+      cx = (faces[0].x + faces[1].x) * 0.5;
+      cy = (faces[0].y + faces[1].y) * 0.5;
+      const spread = Math.hypot(faces[0].x - faces[1].x, faces[0].y - faces[1].y);
+      zoom = clamp(0.65 / Math.max(0.24, spread + 0.22), 1.2, 2.0);
+    }
+    const panX = (0.5 - cx) * zoom;
+    const panY = (0.42 - cy) * zoom;
+    this.setFraming({ zoom, panX, panY }, true);
+    return { ...this.framing };
+  }
+
   setTheme(theme) {
     this.theme = theme === "paper" ? "paper" : "dark";
     this._applyTheme();
   }
 
   setDensity(density) {
-    const next = clamp(Number(density) || 82, 1, 100);
+    const next = clamp(Number(density) || 88, 1, 100);
     if (Math.abs(next - this.density) < 0.5) return;
     this.density = next;
     if (this.image) this.build();
@@ -179,6 +256,38 @@ export class AsciiPortraitEngine {
   setPortraitFocus(focus) {
     this.portraitFocus = clamp(Number(focus), 0, 1);
     if (this.cells.length) this._applyTheme();
+  }
+
+  setFaceDetail(level) {
+    if (this.faceDetail === level) return;
+    this.faceDetail = level;
+    if (this.image) this.build();
+  }
+
+  setContrast(contrast) {
+    this.contrast = clamp(Number(contrast), 0.5, 1.8);
+    if (this.cells.length) this._applyTheme();
+  }
+
+  setBrightness(brightness) {
+    this.brightness = clamp(Number(brightness), 0.5, 1.8);
+    if (this.cells.length) this._applyTheme();
+  }
+
+  drawFramedImage(targetCtx, x, y, w, h) {
+    if (!this.image) return;
+    const { zoom, panX, panY } = this.framing;
+    targetCtx.save();
+    targetCtx.beginPath();
+    targetCtx.rect(x, y, w, h);
+    targetCtx.clip();
+    const dw = w * zoom;
+    const dh = h * zoom;
+    const dx = x + (w - dw) * 0.5 + panX * w;
+    const dy = y + (h - dh) * 0.5 + panY * h;
+    targetCtx.imageSmoothingQuality = "high";
+    targetCtx.drawImage(this.image, dx, dy, dw, dh);
+    targetCtx.restore();
   }
 
   setWind(wind) {
@@ -227,6 +336,25 @@ export class AsciiPortraitEngine {
     const [leftEye, rightEye, chin] = this.calib.pts;
     const aspect = this.image.width / Math.max(1, this.image.height);
     const geom = computeCalibrationGeometry(leftEye, rightEye, chin, aspect);
+
+    // Store calibrated geometry in unframed base photo coordinates as well
+    const { zoom, panX, panY } = this.framing;
+    const unmapPt = (x, y) => [
+      clamp((x - 0.5 - panX) / zoom + 0.5, 0.01, 0.99),
+      clamp((y - 0.5 - panY) / zoom + 0.5, 0.01, 0.99),
+    ];
+    if (this.baseSettings) {
+      const [bfx, bfy] = unmapPt(geom.face.x, geom.face.y);
+      this.baseSettings = {
+        ...this.baseSettings,
+        eyes: geom.eyes.map((e) => {
+          const [bx, by] = unmapPt(e.x, e.y);
+          return { x: bx, y: by, w: e.w / zoom, h: e.h / zoom };
+        }),
+        face: { x: bfx, y: bfy, w: geom.face.w / zoom, h: geom.face.h / zoom },
+        estimated: false,
+      };
+    }
 
     this.settings = {
       ...this.settings,
@@ -295,6 +423,7 @@ export class AsciiPortraitEngine {
     const { charSize, maxRows } = mapDensityToGridParams(this.density);
     const responsiveCharSize = W < H ? charSize * 0.82 : charSize;
     const imgAspect = this.image.width / Math.max(1, this.image.height);
+    const charAspect = this.charAspect;
 
     const portraitH =
       W >= H
@@ -302,9 +431,9 @@ export class AsciiPortraitEngine {
         : Math.min(this.stage.h * 0.88, (this.stage.w * 0.96) / imgAspect);
 
     this.rows = clamp(Math.round(portraitH / responsiveCharSize), 44, maxRows);
-    this.cols = Math.max(24, Math.round((this.rows * imgAspect) / CHAR_ASPECT));
+    this.cols = Math.max(24, Math.round((this.rows * imgAspect) / charAspect));
     this.cellH = portraitH / this.rows;
-    this.cellW = this.cellH * CHAR_ASPECT;
+    this.cellW = this.cellH * charAspect;
     this.offsetX = this.stage.x + (this.stage.w - this.cols * this.cellW) / 2;
     this.offsetY =
       W >= H
@@ -313,19 +442,55 @@ export class AsciiPortraitEngine {
     this.mouseRadius = Math.max(100, this.stage.h * 0.16);
 
     const { cols, rows } = this;
-    const off = document.createElement("canvas");
-    off.width = cols;
-    off.height = rows;
-    const octx = off.getContext("2d", { willReadFrequently: true });
-    octx.imageSmoothingQuality = "high";
-    octx.drawImage(this.image, 0, 0, cols, rows);
-    const px = octx.getImageData(0, 0, cols, rows).data;
+    const detailCfg = getFaceDetailConfig(this.faceDetail);
 
-    // Precompute luminance buffer for fast local mean & contrast boost
+    // 2x supersampled framed image sampling for sharper eyes, glasses, and lip contours
+    const sw = cols * 2;
+    const sh = rows * 2;
+    const off2 = document.createElement("canvas");
+    off2.width = sw;
+    off2.height = sh;
+    const octx2 = off2.getContext("2d", { willReadFrequently: true });
+    this.drawFramedImage(octx2, 0, 0, sw, sh);
+    const px2 = octx2.getImageData(0, 0, sw, sh).data;
+
+    // Average 2x2 sub-samples into cell RGB + luminance + sub-cell contrast preservation
+    const px = new Uint8ClampedArray(cols * rows * 4);
     const lumBuf = new Float32Array(cols * rows);
-    for (let i = 0; i < cols * rows; i++) {
-      const j = i * 4;
-      lumBuf[i] = (0.299 * px[j] + 0.587 * px[j + 1] + 0.114 * px[j + 2]) / 255;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumA = 0;
+        let minL = 1;
+        let maxL = 0;
+        for (let dy = 0; dy < 2; dy++) {
+          for (let dx = 0; dx < 2; dx++) {
+            const j = ((r * 2 + dy) * sw + (c * 2 + dx)) * 4;
+            const r0 = px2[j];
+            const g0 = px2[j + 1];
+            const b0 = px2[j + 2];
+            const a0 = px2[j + 3];
+            sumR += r0;
+            sumG += g0;
+            sumB += b0;
+            sumA += a0;
+            const l0 = (0.299 * r0 + 0.587 * g0 + 0.114 * b0) / 255;
+            if (l0 < minL) minL = l0;
+            if (l0 > maxL) maxL = l0;
+          }
+        }
+        const idx = r * cols + c;
+        const oi = idx * 4;
+        px[oi] = (sumR * 0.25) | 0;
+        px[oi + 1] = (sumG * 0.25) | 0;
+        px[oi + 2] = (sumB * 0.25) | 0;
+        px[oi + 3] = (sumA * 0.25) | 0;
+        const meanL = (0.299 * px[oi] + 0.587 * px[oi + 1] + 0.114 * px[oi + 2]) / 255;
+        // Preserve tiny dark pupils/eyelashes against bright sclera when 2x2 spans an edge
+        lumBuf[idx] = maxL - minL > 0.22 && meanL < 0.55 ? minL * 0.55 + meanL * 0.45 : meanL;
+      }
     }
 
     const lumAt = (c, r) => {
@@ -334,16 +499,21 @@ export class AsciiPortraitEngine {
       return lumBuf[rr * cols + cc];
     };
 
-    const localMean = (c, r) => {
+    const localStats = (c, r) => {
       let sum = 0;
+      let sumSq = 0;
       let n = 0;
       for (let y = r - 2; y <= r + 2; y++) {
-        for (let x = c - 4; x <= c + 4; x++) {
-          sum += lumAt(x, y);
+        for (let x = c - 3; x <= c + 3; x++) {
+          const v = lumAt(x, y);
+          sum += v;
+          sumSq += v * v;
           n++;
         }
       }
-      return sum / n;
+      const mean = sum / n;
+      const std = Math.sqrt(Math.max(0, sumSq / n - mean * mean));
+      return { mean, std };
     };
 
     // Border-connected white/transparent background flood-fill
@@ -378,6 +548,24 @@ export class AsciiPortraitEngine {
     const face = this.settings.face || { x: 0.5, y: 0.42, w: 0.18, h: 0.28 };
     const fcx = face.x * cols;
     const fcy = face.y * rows;
+    const faceCenters =
+      this.settings.faces && this.settings.faces.length
+        ? this.settings.faces
+        : [{ x: face.x, y: face.y }];
+    let minFx = 1;
+    let maxFx = 0;
+    let minFy = 1;
+    let maxFy = 0;
+    for (const fc of faceCenters) {
+      if (fc.x < minFx) minFx = fc.x;
+      if (fc.x > maxFx) maxFx = fc.x;
+      if (fc.y < minFy) minFy = fc.y;
+      if (fc.y > maxFy) maxFy = fc.y;
+    }
+    const groupCx = ((minFx + maxFx) * 0.5) * cols;
+    const groupCy = ((minFy + maxFy) * 0.5) * rows;
+    const groupRx = Math.max(face.w * cols * 1.25, ((maxFx - minFx) * 0.5 + face.w * 1.1) * cols);
+    const groupRy = Math.max(face.h * rows * 1.25, ((maxFy - minFy) * 0.5 + face.h * 1.1) * rows);
     const hand = this.settings.hand && this.settings.hand.length > 2 ? this.settings.hand : null;
 
     this.cells = [];
@@ -401,25 +589,44 @@ export class AsciiPortraitEngine {
         const B = px[i + 2];
 
         const base = lumBuf[r * cols + c];
-        const detail = base - localMean(c, r);
-        // Balanced detail sharpening (avoids grainy skin noise) + bright midtone lift
-        const lum = clamp(Math.pow(clamp(base + detail * 1.15, 0.001, 1), 0.64), 0, 1);
+        const { mean, std } = localStats(c, r);
+        const detail = base - mean;
 
-        const faceCenters =
-          this.settings.faces && this.settings.faces.length
-            ? this.settings.faces
-            : [{ x: face.x, y: face.y }];
+        // Sobel gradient (gx, gy) for facial contour & edge preservation
+        const gx =
+          (lumAt(c + 1, r - 1) + 2 * lumAt(c + 1, r) + lumAt(c + 1, r + 1) -
+            (lumAt(c - 1, r - 1) + 2 * lumAt(c - 1, r) + lumAt(c - 1, r + 1))) *
+          0.25;
+        const gy =
+          (lumAt(c - 1, r + 1) + 2 * lumAt(c, r + 1) + lumAt(c + 1, r + 1) -
+            (lumAt(c - 1, r - 1) + 2 * lumAt(c, r - 1) + lumAt(c + 1, r - 1))) *
+          0.25;
+        const edgeMag = Math.hypot(gx, gy);
+
         let minFaceDist = 1e9;
-        let inBodyZone = false;
         for (const fc of faceCenters) {
-          const d = Math.hypot((c - fc.x * cols) / (face.w * cols), (r - fc.y * rows) / (face.h * rows));
+          const dx = (c - fc.x * cols) / (face.w * cols);
+          const dy = (r - fc.y * rows) / (face.h * rows);
+          const d = Math.hypot(dx, dy);
           if (d < minFaceDist) minFaceDist = d;
-          // Keep neck/shoulders/torso below each face bright too
-          if (r >= fc.y * rows && Math.abs(c - fc.x * cols) <= face.w * cols * 1.65) {
-            inBodyZone = true;
-          }
         }
-        const fd = inBodyZone ? Math.min(minFaceDist, 1.35) : minFaceDist;
+        const gdx = (c - groupCx) / groupRx;
+        const gdy = (r - groupCy) / groupRy;
+        const minFocusDist = Math.hypot(gdx * 0.85, gdy > 0 ? gdy * 0.45 : gdy);
+        const inFace = minFaceDist <= 1.25;
+        const fd = minFaceDist;
+
+        // Adaptive detail gain: stronger local feature clarity inside face/eyes, gentler elsewhere
+        const faceWeight = inFace ? 1 : 0.6;
+        const localStretch =
+          inFace && std > 0.03 ? ((base - mean) / Math.max(0.12, std)) * 0.08 * detailCfg.localGain : 0;
+        const sharpened = clamp(
+          base + detail * detailCfg.detailGain * faceWeight + localStretch,
+          0.001,
+          1
+        );
+        const lum = clamp(Math.pow(sharpened, detailCfg.gamma), 0, 1);
+
         const onBody = (this.settings.body || []).some((poly) =>
           pointInPoly(c / cols, r / rows, poly)
         );
@@ -435,11 +642,17 @@ export class AsciiPortraitEngine {
           G,
           B,
           lum,
+          std,
+          gx,
+          gy,
+          edgeMag,
+          inFace,
           hair,
           fd,
+          focusDist: minFocusDist,
           hand: hand ? pointInPoly(c / cols, r / rows, hand) : false,
           body: r / rows,
-          delay: 0.3 + clamp(fd / 3.2, 0, 1) * (REVEAL_SECONDS - 1.2) + hash(c, r) * 0.5,
+          delay: 0.15 + clamp(fd / 3.2, 0, 1) * (REVEAL_SECONDS - 0.9) + hash(c, r) * 0.4,
           seed: hash(r, c, 7),
         };
 
@@ -458,7 +671,7 @@ export class AsciiPortraitEngine {
 
     // Backdrop ASCII fog grid
     this.bg.h = this.cellH * 2;
-    this.bg.w = this.bg.h * CHAR_ASPECT;
+    this.bg.w = this.bg.h * this.charAspect;
     this.bg.cols = Math.ceil(this.stage.w / this.bg.w);
     this.bg.rows = Math.ceil(this.stage.h / this.bg.h);
     this.bg.skip = new Uint8Array(this.bg.cols * this.bg.rows);
@@ -559,7 +772,7 @@ export class AsciiPortraitEngine {
     hi.width = w;
     hi.height = h;
     const hctx = hi.getContext("2d", { willReadFrequently: true });
-    hctx.drawImage(this.image, 0, 0, w, h);
+    this.drawFramedImage(hctx, 0, 0, w, h);
     const d = hctx.getImageData(0, 0, w, h).data;
     const dark = new Uint8Array(w * h);
 
@@ -613,7 +826,7 @@ export class AsciiPortraitEngine {
         for (let y = (r - 1) * SUB; y < (r + 2) * SUB; y++) {
           for (let x = (c - 1) * SUB; x < (c + 2) * SUB; x++) {
             if (x < 0 || y < 0 || x >= w || y >= h || !dark[y * w + x]) continue;
-            const X = x * CHAR_ASPECT;
+            const X = x * this.charAspect;
             const Y = y;
             m++;
             sx += X;
@@ -675,43 +888,76 @@ export class AsciiPortraitEngine {
   _applyTheme() {
     document.body.dataset.theme = this.theme;
     const dark = this.theme === "dark";
+    const detailCfg = getFaceDetailConfig(this.faceDetail);
 
     for (const cell of this.cells) {
       const { lum, R, G, B } = cell;
+      const focusD = cell.focusDist ?? cell.fd ?? 1;
       const fdVal = cell.fd ?? 1;
-      // Strongly preserve faces & upper body while smoothly dimming busy background clutter
       const focusWeight =
         this.portraitFocus > 0
-          ? 1 - this.portraitFocus * 0.82 * smooth(1.25, 2.55, fdVal)
+          ? 1 - this.portraitFocus * 0.78 * smooth(1.15, 3.2, focusD)
           : 1;
-      cell.renderAlpha = cell.fade * (0.28 + 0.72 * focusWeight);
+      cell.renderAlpha = cell.fade * (0.32 + 0.68 * focusWeight);
 
-      const n = clamp(((dark ? lum : 1 - lum) - 0.02) / 0.94, 0, 1);
-      // Higher ink floor on subject cells so facial tones map to dense, bright glyphs
+      // Apply user Brightness & Contrast controls cleanly
+      const tonedLum = applyToneAdjust(lum, this.brightness, this.contrast);
+      const n = clamp(((dark ? tonedLum : 1 - tonedLum) - 0.02) / 0.94, 0, 1);
+      const inkFloor = cell.inFace ? 0.24 : 0.2;
       const ink =
-        (0.28 + 0.72 * Math.pow(n, 0.78)) *
+        (inkFloor + (1 - inkFloor) * Math.pow(n, 0.8)) *
         (0.55 + 0.45 * cell.fade) *
-        (0.42 + 0.58 * focusWeight);
+        (0.45 + 0.55 * focusWeight);
       cell.ink = ink;
-      cell.ch =
-        cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
+
+      // Adaptive character selection:
+      // 1. Face & eyes: balanced photographic ramp + crisp contour glyphs only on sharp high-contrast edges
+      // 2. Hair: strand ramp + directional flow glyphs
+      // 3. Distant background: sparser lighter ramp so faces remain the visual focal point
+      if (cell.wisp) {
+        cell.ch = cell.wisp;
+      } else if (cell.inFace) {
+        const edgeThresh = 0.32 - detailCfg.edgeWeight * 0.13;
+        const contour =
+          detailCfg.edgeWeight > 0.15 &&
+          (cell.edgeMag || 0) > edgeThresh &&
+          (cell.std || 0) > 0.075 &&
+          tonedLum < 0.64
+            ? pickContourGlyph(cell.gx, cell.gy, edgeThresh)
+            : null;
+        cell.ch =
+          contour ||
+          FACE_RAMP[clamp(Math.round(ink * (FACE_RAMP.length - 1)), 0, FACE_RAMP.length - 1)];
+      } else if (cell.hair) {
+        const hairStroke =
+          (cell.edgeMag || 0) > 0.26 ? pickContourGlyph(cell.gx, cell.gy, 0.26) : null;
+        cell.ch =
+          hairStroke ||
+          HAIR_RAMP[clamp(Math.round(ink * (HAIR_RAMP.length - 1)), 0, HAIR_RAMP.length - 1)];
+      } else if (fdVal > 1.65) {
+        cell.ch =
+          SPARSE_RAMP[clamp(Math.round(ink * (SPARSE_RAMP.length - 1)), 0, SPARSE_RAMP.length - 1)];
+      } else {
+        cell.ch =
+          FACE_RAMP[clamp(Math.round(ink * (FACE_RAMP.length - 1)), 0, FACE_RAMP.length - 1)];
+      }
 
       const grey = (R + G + B) / 3;
-      const sat = 1.15;
+      const sat = 1.14;
       let r = grey + (R - grey) * sat;
       let g = grey + (G - grey) * sat;
       let b = grey + (B - grey) * sat;
       const m = Math.max(r, g, b, 1);
 
       if (dark) {
-        // Luminous color mapping to counteract black inter-glyph spacing
-        const value = (182 + ink * 73) * (0.45 + 0.55 * focusWeight);
-        const hiLift = Math.max(0, ink - 0.62) * 0.35 * focusWeight;
+        const brightBoost = clamp(0.85 + (this.brightness - 1) * 0.4, 0.55, 1.35);
+        const value = clamp((175 + ink * 80) * brightBoost, 45, 255) * (0.45 + 0.55 * focusWeight);
+        const hiLift = Math.max(0, ink - 0.62) * 0.34 * focusWeight;
         r = clamp((r / m) * value * (1 - hiLift) + 255 * hiLift, 0, 255) | 0;
         g = clamp((g / m) * value * (1 - hiLift) + 255 * hiLift, 0, 255) | 0;
         b = clamp((b / m) * value * (1 - hiLift) + 255 * hiLift, 0, 255) | 0;
       } else {
-        const value = 128 - ink * 118;
+        const value = clamp((132 - ink * 122) / clamp(this.brightness, 0.65, 1.5), 0, 220);
         r = clamp((r / m) * value, 0, 255) | 0;
         g = clamp((g / m) * value, 0, 255) | 0;
         b = clamp((b / m) * value, 0, 255) | 0;
@@ -879,17 +1125,18 @@ export class AsciiPortraitEngine {
       return { x: rx, y: ry, age: t - rp.t };
     });
 
-    ctx.font = `800 ${this.cellH * 1.22}px ${FONT}`;
+    ctx.font = `700 ${this.cellH * 1.15}px ${FONT}`;
     ctx.textBaseline = "top";
 
     let lastColor = "";
     let lastAlpha = -1;
     const glowing = [];
     const instantReveal = this.reducedMotion;
+    const chinRow = clamp((face.y || 0.42) + (face.h || 0.24) * 0.96, 0.42, 0.88);
 
     for (let idx = 0; idx < this.cells.length; idx++) {
       const cell = this.cells[idx];
-      const p = instantReveal ? 1 : (t - cell.delay) / 0.7;
+      const p = instantReveal ? 1 : (t - cell.delay) / 0.6;
       if (p <= 0) continue;
 
       let ch = cell.ch;
@@ -905,27 +1152,27 @@ export class AsciiPortraitEngine {
       let y = this.offsetY + cell.r * this.cellH;
       let glow = 0;
 
-      // Natural breathing (lower body rise/fall + subtle chest widen & sway)
-      const lower = smooth(0.45, 1, cell.body);
-      y -= breathe * 3.2 * lower;
-      x += (x - chestX) * 0.006 * breathe * lower + Math.sin(t * 0.55) * 1.6 * lower * motion;
+      // Natural breathing anchored strictly below the chin so facial proportions never distort
+      const lower = smooth(chinRow, 1, cell.body);
+      y -= breathe * 2.8 * lower;
+      x += (x - chestX) * 0.005 * breathe * lower + Math.sin(t * 0.55) * 1.4 * lower * motion;
 
-      // Hair in the wind
-      if (cell.hair) {
+      // Hair in the wind (never moves facial cells)
+      if (cell.hair && !cell.inFace) {
         const w = cell.hair * motion * cell.sAmp;
         const sp = cell.sSpeed;
         const ph = cell.sPhase;
         const gust = Math.pow(0.5 + 0.5 * Math.sin(t * sp + ph - cell.r * 0.09), 2);
         const flutter = Math.sin(t * sp * 3.1 + cell.r * 0.35 + ph * 2) * 0.25;
-        x += (wind.x * gust * 2.4 + flutter) * w * this.cellW;
-        y += wind.y * gust * 2.4 * w * this.cellH * 0.6;
+        x += (wind.x * gust * 2.2 + flutter) * w * this.cellW;
+        y += wind.y * gust * 2.2 * w * this.cellH * 0.55;
       }
 
-      // Eyes: pupil gaze tracking + realistic blinking lid closure
+      // Eyes: pupil gaze tracking + realistic blinking lid closure (kept compact inside iris)
       if (cell.eye && p >= 1) {
         const src =
           this.grid[cell.r - Math.round(this.gaze.y)]?.[cell.c - Math.round(this.gaze.x * 2)];
-        if (src && src.eye && Math.abs(cell.eye.u) < 0.85) {
+        if (src && src.eye && Math.abs(cell.eye.u) < 0.78 && Math.abs(cell.eye.v) < 0.78) {
           ch = src.ch;
           color = src.color;
         }
@@ -939,6 +1186,9 @@ export class AsciiPortraitEngine {
         }
       }
 
+      // Keep facial features stable under cursor/click waves while preserving luminous glow
+      const waveDamp = cell.inFace ? 0.22 : 1;
+
       // Cursor water-like light ripples
       if (pres > 0.01) {
         const dx = x - mx;
@@ -948,10 +1198,10 @@ export class AsciiPortraitEngine {
           const d = Math.sqrt(d2) || 1;
           const f = Math.pow(1 - d2 / (R * R), 2) * pres;
           const wave = Math.sin(d * 0.09 - t * 6);
-          const push = wave * f * 4.5 * motion;
+          const push = wave * f * 4.2 * motion * waveDamp;
           x += (dx / d) * push;
           y += (dy / d) * push;
-          glow = Math.max(0, wave) * f * 0.62;
+          glow = Math.max(0, wave) * f * 0.58;
         }
       }
 
@@ -965,8 +1215,8 @@ export class AsciiPortraitEngine {
         const band = 1 - Math.abs(rd - radius) / 52;
         if (band > 0) {
           const k = band * band * (1 - rp.age / 2.5);
-          x += (rdx / (rd || 1)) * k * 10;
-          y += (rdy / (rd || 1)) * k * 10;
+          x += (rdx / (rd || 1)) * k * 9 * waveDamp;
+          y += (rdy / (rd || 1)) * k * 9 * waveDamp;
           glow = Math.max(glow, k);
         }
       }
@@ -1011,13 +1261,25 @@ export class AsciiPortraitEngine {
     if (dark) this._drawBloom(W, H);
     this._drawLens(t, dark);
     ctx.restore();
+
+    this.onRenderOverlay({
+      offsetX: this.offsetX,
+      offsetY: this.offsetY,
+      width: this.cols * this.cellW,
+      height: this.rows * this.cellH,
+      fx,
+      fy,
+      zoom,
+      driftX,
+      driftY,
+    });
   }
 
   _drawDebugOverlay(ctx) {
     ctx.save();
     ctx.globalAlpha = this.calib ? 0.55 : 0.35;
-    ctx.drawImage(
-      this.image,
+    this.drawFramedImage(
+      ctx,
       this.offsetX,
       this.offsetY,
       this.cols * this.cellW,
@@ -1074,7 +1336,7 @@ export class AsciiPortraitEngine {
     const W = window.innerWidth;
     const H = window.innerHeight;
     const cellH = 20;
-    const cellW = cellH * CHAR_ASPECT;
+    const cellW = cellH * this.charAspect;
     const cols = Math.ceil(W / cellW);
     const rows = Math.ceil(H / cellH);
     const tm = t * motion;
