@@ -15,11 +15,11 @@ export function createDemoPortrait() {
   ctx.fillStyle = "#f7f7f7";
   ctx.fillRect(0, 0, W, H);
 
-  // Back hair volume (dark indigo-espresso gradient for rich ASCII color)
-  const hairGrad = ctx.createLinearGradient(160, 80, 560, 760);
-  hairGrad.addColorStop(0, "#1c1f2e");
-  hairGrad.addColorStop(0.5, "#2b2338");
-  hairGrad.addColorStop(1, "#161824");
+  // Back hair volume (luminous indigo-slate with rim highlights so hair is bright and visible on dark canvas)
+  const hairGrad = ctx.createRadialGradient(360, 230, 40, 360, 360, 290);
+  hairGrad.addColorStop(0, "#4b5b88");
+  hairGrad.addColorStop(0.55, "#364166");
+  hairGrad.addColorStop(1, "#262d47");
   ctx.fillStyle = hairGrad;
 
   ctx.beginPath();
@@ -35,15 +35,15 @@ export function createDemoPortrait() {
   // Flowing hair locks & flyaway strands over the white backdrop
   ctx.lineCap = "round";
   const strands = [
-    [220, 210, 145, 310, 125, 440, 1.8, "#222536"],
-    [210, 250, 140, 380, 150, 520, 1.5, "#2b2d42"],
-    [500, 195, 575, 290, 610, 430, 2.0, "#1d2030"],
-    [510, 240, 590, 350, 635, 510, 1.6, "#282a3e"],
-    [495, 290, 580, 420, 620, 590, 1.4, "#202234"],
-    [340, 115, 290, 82, 230, 96, 1.3, "#26283a"],
-    [380, 112, 445, 78, 510, 102, 1.4, "#26283a"],
-    [525, 380, 600, 495, 645, 635, 1.2, "#1f2233"],
-    [195, 360, 145, 470, 132, 600, 1.3, "#1f2233"],
+    [220, 210, 145, 310, 125, 440, 2.2, "#4b5d8a"],
+    [210, 250, 140, 380, 150, 520, 1.8, "#6078ad"],
+    [500, 195, 575, 290, 610, 430, 2.4, "#4b5d8a"],
+    [510, 240, 590, 350, 635, 510, 2.0, "#6882bd"],
+    [495, 290, 580, 420, 620, 590, 1.7, "#4f6291"],
+    [340, 115, 290, 82, 230, 96, 1.7, "#6882bd"],
+    [380, 112, 445, 78, 510, 102, 1.7, "#6882bd"],
+    [525, 380, 600, 495, 645, 635, 1.5, "#5a6fa3"],
+    [195, 360, 145, 470, 132, 600, 1.5, "#5a6fa3"],
   ];
   for (const [x0, y0, cx1, cy1, x1, y1, lw, col] of strands) {
     ctx.strokeStyle = col;
@@ -128,7 +128,7 @@ export function createDemoPortrait() {
   }
 
   // Front hair bangs & framing curls
-  ctx.fillStyle = "#1c1f2e";
+  ctx.fillStyle = "#39466b";
   ctx.beginPath();
   ctx.moveTo(238, 310);
   ctx.bezierCurveTo(236, 195, 295, 145, 372, 150);
@@ -151,10 +151,10 @@ export function createDemoPortrait() {
 
   // Eyes (sclera, vivid iris, dark pupil, bright studio catchlight)
   const drawEye = (ex, ey) => {
-    // Eye socket shadow
-    const sock = ctx.createRadialGradient(ex, ey, 6, ex, ey, 34);
-    sock.addColorStop(0, "rgba(110, 58, 42, 0.35)");
-    sock.addColorStop(1, "rgba(110, 58, 42, 0)");
+    // Subtle eye socket shadow
+    const sock = ctx.createRadialGradient(ex, ey, 6, ex, ey, 30);
+    sock.addColorStop(0, "rgba(135, 74, 54, 0.18)");
+    sock.addColorStop(1, "rgba(135, 74, 54, 0)");
     ctx.fillStyle = sock;
     ctx.beginPath();
     ctx.ellipse(ex, ey, 34, 22, 0, 0, Math.PI * 2);
